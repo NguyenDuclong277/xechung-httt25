@@ -19,3 +19,6 @@ frontend/dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local reports / slides (keep local only, do not push to GitHub)
+TaiLieu_BaoCao/
