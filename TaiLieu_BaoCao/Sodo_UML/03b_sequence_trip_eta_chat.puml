@@ -1,0 +1,56 @@
+@startuml Sequence_02_Trip_ETA_Chat
+skinparam backgroundColor #FFFFFF
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+
+title Biểu đồ Tuần tự (2/2): Bắt Đầu Chuyến, Theo Dõi ETA & Nhắn Tin 1-1 Thời Gian Thực
+
+actor "Tài xế\n(Driver)" as Driver
+actor "Hành khách\n(Passenger)" as Passenger
+boundary "Giao diện ReactJS &\nAPI / WS <<boundary>>" as UI
+control "TripController\n<<control>>" as TripCtrl
+control "ChatService &\nConnectionHub <<control>>" as Hub
+entity "Trip / Booking /\nMessage <<entity>>" as Ent
+database "SQL Server\n(CarPoolingDB)" as DB
+
+== 1. Tài xế Bắt đầu chuyến & Tính ETA (UC09) ==
+Driver -> UI : Bấm "Bắt đầu chuyến" trên /bookings
+UI -> TripCtrl : POST /api/trips/{id}/start (JWT)
+TripCtrl -> DB : UPDATE trips SET status='IN_PROGRESS', initial_eta_at, eta_at
+TripCtrl -> DB : Tính pickup_eta_at cho khách CONFIRMED; chuyển PENDING -> EXPIRED
+TripCtrl -> Hub : publish_many([driver, passengers], trip_eta_update)
+TripCtrl -> Hub : emit_journey_alert("[XE ĐÃ KHỞI HÀNH]")
+Hub --> UI : WebSocket push (trip_eta_update + thẻ hành trình)
+UI --> Passenger : Cập nhật banner "Đang di chuyển" & ETA tức thì
+
+== 2. Cập nhật vị trí GPS / Mô phỏng di chuyển dọc tuyến ==
+loop Mỗi bước di chuyển (GPS thật hoặc nút Mô phỏng)
+    Driver -> UI : Gửi tọa độ hiện tại (lat, lng)
+    UI -> TripCtrl : POST /api/trips/{id}/position
+    TripCtrl -> Ent : Tính progress_pct, remaining_duration_sec, eta_at
+    TripCtrl -> DB : UPDATE trips SET last_lat, last_lng, progress_pct, eta_at
+    TripCtrl -> Hub : publish_many([driver, passengers], trip_eta_update)
+    Hub --> UI : WebSocket push vị trí mới
+    UI --> Passenger : Marker xe trượt mượt trên bản đồ React-Leaflet
+    opt progress_pct >= 75% (Chuẩn bị kết thúc)
+        TripCtrl -> Hub : emit_journey_alert("[CHUẨN BỊ KẾT THÚC]")
+        Hub --> UI : Đẩy thẻ cảnh báo sắp tới nơi vào khung Chat
+    end
+end
+
+== 3. Nhắn tin nội bộ 1-1 & Thông báo nhanh 1 chạm (UC11) ==
+Passenger -> UI : Gửi tin nhắn hoặc bấm nút nhanh "Tôi đã sẵn sàng ở điểm đón"
+UI -> Hub : POST /api/conversations/{id}/messages (hoặc /trip-alert)
+Hub -> DB : INSERT INTO messages (...)
+DB --> Hub : Message mới (id, sent_at)
+Hub --> UI : WebSocket push ("new_message") cho Tài xế & Hành khách
+UI --> Driver : Hiển thị tin nhắn / thẻ hành trình tức thì (Real-time)
+
+== 4. Hoàn thành chuyến & Mở đánh giá 2 chiều (UC10) ==
+Driver -> UI : Bấm "Hoàn thành chuyến"
+UI -> TripCtrl : POST /api/trips/{id}/complete
+TripCtrl -> DB : UPDATE trips & bookings SET status='COMPLETED', progress_pct=100
+TripCtrl -> Hub : emit_journey_alert("[ĐÃ ĐẾN NƠI]") & publish trip_completed
+Hub --> UI : WebSocket push hoàn thành chuyến
+UI --> Passenger : Hiển thị nút "Đánh giá chuyến đi (1-5 sao)"
+@enduml

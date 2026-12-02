@@ -1,0 +1,48 @@
+@startuml UC_Diagram_CarPooling
+left to right direction
+skinparam packageStyle rectangle
+
+actor "Người dùng\n(User)" as User
+actor "Hành khách\n(Passenger)" as Passenger
+actor "Tài xế\n(Driver)" as Driver
+actor "Quản trị viên\n(Admin)" as Admin
+
+Passenger --|> User
+Driver --|> User
+Admin --|> User
+
+rectangle "Hệ thống Chia sẻ Chuyến xe (Car Pooling - HTTT25)" {
+    usecase "UC01: Đăng ký / Đăng nhập JWT" as UC01
+    usecase "UC02: Quản lý hồ sơ & Phương tiện" as UC02
+    usecase "UC03: Đăng / Sửa / Nhân bản chuyến đi" as UC03
+    usecase "UC04: Xem tuyến đường bộ & Chỉ đường (OSRM)" as UC04
+    usecase "UC05: Tìm chuyến theo lộ trình/bán kính" as UC05
+    usecase "UC06: Đăng tin tìm xe & Mời đi chung" as UC06
+    usecase "UC07: Đặt chỗ (kèm tọa độ đón/trả)" as UC07
+    usecase "UC08: Duyệt / Từ chối / Hủy (có lý do)" as UC08
+    usecase "UC09: Bắt đầu chuyến, vị trí & ETA realtime" as UC09
+    usecase "UC10: Hoàn thành & Đánh giá 2 chiều" as UC10
+    usecase "UC11: Nhắn tin 1-1 & Thông báo realtime" as UC11
+    usecase "UC12: Xem thống kê cá nhân" as UC12
+    usecase "UC13: Báo cáo Admin, xu hướng & Xuất CSV" as UC13
+    usecase "UC14: Quản trị người dùng & Tham số" as UC14
+}
+
+User --> UC01
+User --> UC02
+User --> UC10
+User --> UC11
+User --> UC12
+Driver --> UC03
+Driver --> UC08
+Driver --> UC09
+Passenger --> UC05
+Passenger --> UC06
+Passenger --> UC07
+Admin --> UC13
+Admin --> UC14
+
+UC03 ..> UC04 : <<uses>>
+UC07 ..> UC01 : <<uses>>
+UC10 ..> UC09 : <<extends>>
+@enduml

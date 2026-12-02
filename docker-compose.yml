@@ -1,0 +1,65 @@
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-CarPooling_Dev123!}"
+      MSSQL_PID: "Express"
+    # Cô lập SQL Server hoàn toàn trong mạng nội bộ Docker (không đụng cổng 1433 trên Windows và tăng bảo mật).
+    # Nếu cần mở SSMS kết nối trực tiếp vào SQL trong Docker, hãy bỏ dấu # ở 2 dòng dưới (dùng cổng 14330):
+    # ports:
+    #   - "14330:1433"
+    volumes:
+      - sqlserver_data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$${MSSQL_SA_PASSWORD}\" -Q \"SELECT 1\" -b"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  db-init:
+    image: mcr.microsoft.com/mssql-tools:latest
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-CarPooling_Dev123!}"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        /opt/mssql-tools/bin/sqlcmd -S sqlserver -U sa -P "$${MSSQL_SA_PASSWORD}" \
+          -Q "IF DB_ID(N'CarPoolingDB') IS NULL CREATE DATABASE [CarPoolingDB];"
+    restart: "no"
+
+  backend:
+    build:
+      context: ./backend
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: "mssql+pyodbc://sa:${MSSQL_SA_PASSWORD:-CarPooling_Dev123!}@sqlserver:1433/CarPoolingDB?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:-carpooling-httt25-super-secret-jwt-key-2026}"
+    # Backend chỉ giao tiếp nội bộ qua Nginx Reverse Proxy của frontend (ẩn cổng 8000 và /docs khỏi bên ngoài).
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: "same-origin"
+        VITE_WS_URL: "same-origin"
+    depends_on:
+      - backend
+    ports:
+      - "5173:5173"
+    restart: unless-stopped
+
+volumes:
+  sqlserver_data:

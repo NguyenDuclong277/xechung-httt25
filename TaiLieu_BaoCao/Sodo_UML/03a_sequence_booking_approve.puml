@@ -1,0 +1,69 @@
+@startuml Sequence_01_Booking_Approve
+skinparam backgroundColor #FFFFFF
+skinparam sequenceMessageAlign center
+skinparam responseMessageBelowArrow true
+
+title Biểu đồ Tuần tự (1/2): Đăng Chuyến, Tìm Kiếm, Đặt Chỗ & Duyệt Chỗ Chống Quá Ghế
+
+actor "Tài xế\n(Driver)" as Driver
+actor "Hành khách\n(Passenger)" as Passenger
+boundary "Giao diện ReactJS &\nREST API <<boundary>>" as UI
+control "TripController\n<<control>>" as TripCtrl
+control "BookingController\n<<control>>" as BookCtrl
+entity "Vehicle / Trip\n<<entity>>" as TripEnt
+entity "Booking\n<<entity>>" as BookEnt
+database "SQL Server\n(CarPoolingDB)" as DB
+
+== 1. Tài xế Đăng tin chuyến đi (UC03) ==
+Driver -> UI : Chọn xe, điểm đi/đến (OSRM), giờ đi, số ghế, giá
+UI -> TripCtrl : POST /api/trips (JWT)
+TripCtrl -> TripEnt : vehicle.validate_seat_capacity(total_seats)
+alt Hợp lệ & Không trùng giờ tài xế
+    TripCtrl -> DB : INSERT INTO trips (status='OPEN', polyline, eta)
+    DB --> TripCtrl : Trip mới (#id)
+    TripCtrl --> UI : 201 Created (TripOut)
+    UI --> Driver : Thông báo đăng chuyến thành công
+else Vượt sức chứa xe hoặc trùng khung giờ
+    TripCtrl --> UI : 400 Bad Request
+    UI --> Driver : Hiển thị thông báo lỗi
+end
+
+== 2. Hành khách Tìm kiếm & Đặt chỗ (UC05 & UC07) ==
+Passenger -> UI : Tìm chuyến (từ khóa không dấu / bán kính hành lang)
+UI -> TripCtrl : GET /api/trips
+TripCtrl -> DB : Truy vấn chuyến OPEN & lọc polyline_match()
+DB --> TripCtrl : Danh sách chuyến khớp lộ trình
+TripCtrl --> UI : 200 OK (TripPage)
+UI --> Passenger : Hiển thị danh sách + Bản đồ Leaflet
+
+Passenger -> UI : Chọn số ghế, điểm đón/trả & Xác nhận đặt chỗ
+UI -> BookCtrl : POST /api/bookings (JWT)
+BookCtrl -> DB : SELECT id FROM trips WITH (UPDLOCK, ROWLOCK)
+BookCtrl -> TripEnt : trip.can_book(seats_booked)
+alt Đủ ghế, không trùng giờ & điểm đón trong bán kính
+    BookCtrl -> BookEnt : Tạo Booking (PENDING hoặc CONFIRMED nếu auto_accept)
+    BookEnt -> DB : INSERT INTO bookings
+    BookCtrl --> UI : 201 Created (BookingOut)
+    UI --> Passenger : Chuyển tới /bookings + Thông báo realtime
+else Hết ghế hoặc lệch tuyến quá giới hạn
+    BookCtrl --> UI : 400 Bad Request
+    UI --> Passenger : Hiển thị cảnh báo lỗi
+end
+
+== 3. Tài xế Duyệt yêu cầu đặt chỗ có khóa chống quá ghế (UC08) ==
+Driver -> UI : Mở sơ đồ ghế TripSeatMap & bấm "Nhận khách"
+UI -> BookCtrl : POST /api/bookings/{id}/approve
+BookCtrl -> DB : SELECT id FROM trips WITH (UPDLOCK, ROWLOCK)
+BookCtrl -> TripEnt : trip.reserve_seats(seats_booked)
+alt Còn đủ ghế trống
+    TripEnt -> DB : UPDATE trips SET available_seats, status ('OPEN'/'FULL')
+    BookCtrl -> BookEnt : booking.status = 'CONFIRMED'
+    BookEnt -> DB : UPDATE bookings SET status='CONFIRMED'
+    BookCtrl --> UI : 200 OK (BookingOut + mở khóa SĐT)
+    UI --> Driver : Cập nhật sơ đồ ghế TripSeatMap
+    UI --> Passenger : Đẩy thông báo realtime "Đặt chỗ đã được duyệt!"
+else Ghế vừa bị khách khác đặt hết
+    BookCtrl --> UI : 400 Bad Request (Không âm ghế)
+    UI --> Driver : Thông báo chuyến đã đủ ghế
+end
+@enduml
