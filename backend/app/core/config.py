@@ -63,6 +63,9 @@ SETTING_DEFS: Dict[str, Tuple[float, str, str, float, float]] = {
     "search_default_radius_km": (3, "Bán kính tìm kiếm mặc định", "km", 0.5, 30),
     "chat_readonly_days": (7, "Hội thoại chỉ đọc sau khi chuyến kết thúc", "ngày", 0, 365),
     "inquiry_message_limit": (3, "Số tin hỏi trước khi đặt chỗ (tới khi tài xế trả lời)", "tin", 1, 20),
+    "base_fare_vnd": (15000, "Phí mở cửa cơ bản mỗi lượt đặt theo chặng", "đ", 0, 200000),
+    "fare_per_km_vnd": (1500, "Đơn giá chuẩn theo km (đi ghép theo lộ trình)", "đ/km", 100, 50000),
+    "charter_multiplier": (2.8, "Hệ số nhân khi khách đặt Bao nguyên chuyến", "x", 1.0, 10.0),
 }
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "carpooling-httt25-super-secret-jwt-key-2026")

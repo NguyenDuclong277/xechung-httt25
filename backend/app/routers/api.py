@@ -11,18 +11,22 @@ from app.core.database import get_db
 from app.core.security import SecurityManager, get_current_admin, get_current_user
 from app.models.entities import Review, User, Vehicle
 from app.schemas.dto import (
-    BookingCreate, BookingOut, BookingReason, BookingUpdate, ChangePasswordRequest, CloneResult,
-    ConversationCreate, ConversationOut, InviteIn, MessageCreate, MessageOut, MyTripOut, NotificationList,
-    PlaceOut, PositionUpdate, ReviewCreate, ReviewOut, RideRequestCreate, RideRequestOut, RouteOptionOut,
-    RoutePreviewOut, RoutePreviewRequest, RouteStepOut, TokenResponse, TripAlertCreate, TripClone,
-    TripCreate, TripLiveOut, TripOut, TripPage, TripReason, TripUpdate, UserCreate, UserLogin, UserOut,
+    BookingCreate, BookingOut, BookingQuoteOut, BookingQuoteRequest, BookingReason, BookingUpdate,
+    ChangePasswordRequest, CloneResult, ConversationCreate, ConversationOut, DispatchAssignRequestIn,
+    DispatchCreateTripIn, DispatchReassignDriverIn, DriverStatusUpdate, InviteIn, MessageCreate,
+    MessageOut, MyTripOut, NotificationList, PlaceOut, PositionUpdate, ReviewCreate, ReviewOut,
+    RideRequestCreate, RideRequestOut, RideRequestQuoteIn, RouteOptionOut, RoutePreviewOut,
+    RoutePreviewRequest, RouteStepOut, TokenResponse, TripAlertCreate, TripClone, TripCreate,
+    TripLiveOut, TripOut, TripPage, TripReason, TripUpdate, UserCreate, UserLogin, UserOut,
     UserUpdate, VehicleCreate, VehicleOut, VehicleUpdate,
 )
 from app.services.accounts import AuthController, VehicleController
 from app.services.bookings import BookingController
 from app.services.chat_and_requests import ChatService, RideRequestService
+from app.services.dispatch import DispatchController
 from app.services.geocoding import GeocodingService
 from app.services.notifications import NotificationService
+from app.services.pricing import SegmentPricingService
 from app.services.realtime import hub
 from app.services.reports import ReportController
 from app.services.routing import RoutingService
@@ -103,6 +107,16 @@ def change_password(
 ):
     AuthController.change_password(db, current_user, data.current_password, data.new_password)
     return {"ok": True}
+
+
+@api_router.put("/api/auth/driver-status", response_model=UserOut, tags=["Auth"])
+def update_driver_status(
+    data: DriverStatusUpdate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
+):
+    current_user.driver_status = data.driver_status
+    db.commit()
+    db.refresh(current_user)
+    return current_user
 
 
 # ==================== 3. PHƯƠNG TIỆN ====================
@@ -229,6 +243,11 @@ def cancel_trip(
 
 
 # ==================== 5. ĐẶT CHỖ & ĐÁNH GIÁ 2 CHIỀU ====================
+@api_router.post("/api/bookings/quote", response_model=BookingQuoteOut, tags=["Bookings"])
+def quote_booking(payload: BookingQuoteRequest, db: Session = Depends(get_db)):
+    return BookingController.quote_booking(db, payload)
+
+
 @api_router.post("/api/bookings", response_model=BookingOut, status_code=201, tags=["Bookings"])
 def create_booking(booking_in: BookingCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     return BookingController.request_booking(db, current_user, booking_in)
@@ -352,6 +371,20 @@ def list_ride_requests(db: Session = Depends(get_db)):
     return RideRequestService.list_open(db)
 
 
+@api_router.post("/api/ride-requests/quote", tags=["RideRequests"])
+def quote_ride_request(payload: RideRequestQuoteIn, db: Session = Depends(get_db)):
+    return SegmentPricingService.quote_standalone_request(
+        db,
+        payload.origin_lat,
+        payload.origin_lng,
+        payload.dest_lat,
+        payload.dest_lng,
+        payload.seats,
+        payload.booking_mode,
+        payload.departure_time,
+    )
+
+
 @api_router.post("/api/ride-requests", response_model=RideRequestOut, status_code=201, tags=["RideRequests"])
 def create_ride_request(
     payload: RideRequestCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)
@@ -464,6 +497,63 @@ def export_system_csv(
     )
 
 
+@api_router.get("/api/reports/admin/drivers/{driver_id}", tags=["Reports"])
+def get_admin_driver_detail_report(
+    driver_id: int,
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+):
+    return ReportController.get_driver_detail(db, driver_id, date_from, date_to)
+
+
+@api_router.get("/api/reports/admin/drivers/{driver_id}/export.csv", tags=["Reports"])
+def export_admin_driver_csv(
+    driver_id: int,
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+):
+    csv_text = ReportController.export_driver_csv(db, driver_id, date_from, date_to)
+    return Response(
+        content=csv_text.encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="driver_{driver_id}_report.csv"'},
+    )
+
+
+# ==================== 9. TRUNG TÂM ĐIỀU PHỐI TÀI XẾ (ADMIN DISPATCH) ====================
+@api_router.get("/api/admin/dispatch/overview", tags=["AdminDispatch"])
+def admin_dispatch_overview(db: Session = Depends(get_db), admin: User = Depends(get_current_admin)):
+    return DispatchController.get_overview(db)
+
+
+@api_router.post("/api/admin/dispatch/create-trip", tags=["AdminDispatch"])
+def admin_dispatch_create_trip(
+    payload: DispatchCreateTripIn, db: Session = Depends(get_db), admin: User = Depends(get_current_admin)
+):
+    return DispatchController.dispatch_new_trip(db, admin, payload)
+
+
+@api_router.post("/api/admin/dispatch/assign-request", tags=["AdminDispatch"])
+def admin_dispatch_assign_request(
+    payload: DispatchAssignRequestIn, db: Session = Depends(get_db), admin: User = Depends(get_current_admin)
+):
+    return DispatchController.assign_request_to_existing_trip(db, admin, payload)
+
+
+@api_router.post("/api/admin/dispatch/trips/{trip_id}/reassign", tags=["AdminDispatch"])
+def admin_dispatch_reassign_driver(
+    trip_id: int,
+    payload: DispatchReassignDriverIn,
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+):
+    return DispatchController.reassign_trip_driver(db, admin, trip_id, payload)
+
+
 @api_router.get("/api/admin/users", response_model=List[UserOut], tags=["Admin"])
 def admin_list_users(db: Session = Depends(get_db), admin: User = Depends(get_current_admin)):
     return db.query(User).order_by(User.created_at.desc()).all()
@@ -509,3 +599,11 @@ def admin_update_settings(
     except ValueError as e:
         raise HTTPException(400, str(e))
     return SettingsService.describe(db)
+
+
+@api_router.post("/api/admin/demo/reset", tags=["Admin"])
+def admin_reset_demo_data(admin: User = Depends(get_current_admin)):
+    """Làm mới toàn bộ mốc thời gian và dữ liệu mẫu Demo ngay trên giao diện Admin."""
+    from app.services.demo_seed import seed_demo_data
+
+    return seed_demo_data()

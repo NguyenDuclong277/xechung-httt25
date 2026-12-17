@@ -5,10 +5,11 @@ from collections import defaultdict
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from fastapi import HTTPException
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.config import fmt_vn, to_vn, utcnow, vn_day_bounds_utc
-from app.models.entities import Booking, Trip, User, Vehicle
+from app.core.config import fmt_vn, iso_utc, to_vn, utcnow, vn_day_bounds_utc
+from app.models.entities import Booking, Review, Trip, User, Vehicle
 from app.services.settings_service import SettingsService
 
 
@@ -361,6 +362,42 @@ class ReportController:
                 current_year_income += val
 
         driver_summary_map: Dict[int, Dict[str, Any]] = {}
+        # Khởi tạo sẵn tất cả người dùng có đăng ký phương tiện để Admin nhìn thấy đầy đủ đội ngũ tài xế
+        drivers_with_vehicles = (
+            db.query(User)
+            .options(joinedload(User.vehicles))
+            .filter(User.vehicles.any())
+            .all()
+        )
+        for du in drivers_with_vehicles:
+            driver_summary_map[du.id] = {
+                "driver_id": du.id,
+                "full_name": du.full_name,
+                "email": du.email,
+                "phone": du.phone,
+                "department": du.department,
+                "driver_status": du.driver_status or "AVAILABLE",
+                "is_active": du.is_active,
+                "vehicles_count": len(du.vehicles or []),
+                "vehicles_summary": ", ".join(f"{v.brand} {v.model} ({v.license_plate})" for v in (du.vehicles or [])),
+                "rating_avg": du.rating_avg,
+                "rating_count": du.rating_count,
+                "total_trips": 0,
+                "completed_trips": 0,
+                "cancelled_trips": 0,
+                "active_trips": 0,
+                "dispatched_trips": 0,
+                "passengers_carried": 0,
+                "distance_km": 0.0,
+                "total_income": 0.0,
+                "paid_income": 0.0,
+                "unpaid_income": 0.0,
+                "_cap_fin": 0,
+                "_fill_fin": 0,
+                "_ot_cnt": 0,
+                "_eta_cnt": 0,
+            }
+
         for t in all_trips:
             d = t.driver
             if not d:
@@ -370,21 +407,34 @@ class ReportController:
                 {
                     "driver_id": d.id,
                     "full_name": d.full_name,
+                    "email": d.email,
                     "phone": d.phone,
+                    "department": d.department,
+                    "driver_status": d.driver_status or "AVAILABLE",
+                    "is_active": d.is_active,
+                    "vehicles_count": 0,
+                    "vehicles_summary": "",
                     "rating_avg": d.rating_avg,
                     "rating_count": d.rating_count,
                     "total_trips": 0,
                     "completed_trips": 0,
                     "cancelled_trips": 0,
                     "active_trips": 0,
+                    "dispatched_trips": 0,
                     "passengers_carried": 0,
                     "distance_km": 0.0,
                     "total_income": 0.0,
                     "paid_income": 0.0,
                     "unpaid_income": 0.0,
+                    "_cap_fin": 0,
+                    "_fill_fin": 0,
+                    "_ot_cnt": 0,
+                    "_eta_cnt": 0,
                 },
             )
             ds["total_trips"] += 1
+            if t.is_dispatched:
+                ds["dispatched_trips"] += 1
             t_bs = all_bookings_by_trip[t.id]
             if t.status == "COMPLETED":
                 ds["completed_trips"] += 1
@@ -398,6 +448,14 @@ class ReportController:
                 ds["total_income"] += val
                 ds["paid_income"] += paid_val
                 ds["unpaid_income"] += max(0.0, val - paid_val)
+                ds["_cap_fin"] += t.total_seats
+                ds["_fill_fin"] += seats_filled
+
+                ref = t.initial_eta_at or t.planned_arrival_time
+                if t.arrived_at and ref:
+                    ds["_eta_cnt"] += 1
+                    if (t.arrived_at - ref).total_seconds() <= tol_min * 60:
+                        ds["_ot_cnt"] += 1
 
                 app_total_income += val
                 app_paid_income += paid_val
@@ -408,9 +466,18 @@ class ReportController:
             elif t.status in ("OPEN", "FULL", "IN_PROGRESS"):
                 ds["active_trips"] += 1
 
+        for ds in driver_summary_map.values():
+            cap_f = ds.pop("_cap_fin", 0)
+            fill_f = ds.pop("_fill_fin", 0)
+            ot_c = ds.pop("_ot_cnt", 0)
+            eta_c = ds.pop("_eta_cnt", 0)
+            ds["occupancy_rate"] = round((fill_f / cap_f) * 100, 1) if cap_f else 0.0
+            ds["on_time_rate"] = round((ot_c / eta_c) * 100, 1) if eta_c else None
+            ds["cancel_rate"] = round((ds["cancelled_trips"] / ds["total_trips"]) * 100, 1) if ds["total_trips"] else 0.0
+
         driver_income_table = sorted(
             driver_summary_map.values(),
-            key=lambda x: (x["total_income"], x["completed_trips"]),
+            key=lambda x: (x["total_income"], x["completed_trips"], x["vehicles_count"]),
             reverse=True,
         )
 
@@ -598,4 +665,238 @@ class ReportController:
                 fmt_vn(t.initial_eta_at or t.planned_arrival_time, True) if (t.initial_eta_at or t.planned_arrival_time) else "",
                 fmt_vn(t.arrived_at, True) if t.arrived_at else "",
             ])
+        return buf.getvalue()
+
+    @staticmethod
+    def get_driver_detail(
+        db: Session,
+        driver_id: int,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Hồ sơ thống kê chuyên sâu của riêng 1 Tài xế dành cho Admin."""
+        driver = (
+            db.query(User)
+            .options(joinedload(User.vehicles))
+            .filter(User.id == driver_id)
+            .first()
+        )
+        if not driver:
+            raise HTTPException(404, "Không tìm thấy tài xế")
+
+        settings = SettingsService.all(db)
+        co2_per_km = settings["co2_kg_per_km"]
+        tol_min = settings["on_time_tolerance_min"]
+        start_utc, end_utc = _parse_range(date_from, date_to)
+
+        tq = (
+            db.query(Trip)
+            .options(
+                joinedload(Trip.vehicle),
+                joinedload(Trip.bookings).joinedload(Booking.passenger),
+            )
+            .filter(Trip.driver_id == driver.id)
+        )
+        if start_utc:
+            tq = tq.filter(Trip.departure_time >= start_utc)
+        if end_utc:
+            tq = tq.filter(Trip.departure_time < end_utc)
+        trips = tq.order_by(Trip.departure_time.desc()).all()
+
+        bookings_by_trip: Dict[int, List[Booking]] = {t.id: list(t.bookings or []) for t in trips}
+
+        total_trips = len(trips)
+        completed_trips = cancelled_trips = active_trips = dispatched_trips = 0
+        passengers_carried = 0
+        distance_km = seat_km = 0.0
+        total_income = paid_income = 0.0
+        cap_fin = fill_fin = ot_cnt = eta_cnt = 0
+
+        trips_detail = []
+        for t in trips:
+            if t.is_dispatched:
+                dispatched_trips += 1
+            t_bks = bookings_by_trip.get(t.id, [])
+            trip_income = 0.0
+            trip_paid = 0.0
+
+            if t.status == "COMPLETED":
+                completed_trips += 1
+                comp_bs = [b for b in t_bks if b.status == "COMPLETED"]
+                trip_income = sum(b.total_price for b in comp_bs)
+                trip_paid = sum(b.total_price for b in comp_bs if b.is_paid)
+                s_fill = sum(b.seats_booked for b in comp_bs)
+
+                total_income += trip_income
+                paid_income += trip_paid
+                passengers_carried += s_fill
+                distance_km += t.distance_km or 0.0
+                seat_km += (t.distance_km or 0.0) * s_fill
+                cap_fin += t.total_seats
+                fill_fin += s_fill
+
+                ref = t.initial_eta_at or t.planned_arrival_time
+                if t.arrived_at and ref:
+                    eta_cnt += 1
+                    if (t.arrived_at - ref).total_seconds() <= tol_min * 60:
+                        ot_cnt += 1
+            elif t.status == "CANCELLED":
+                cancelled_trips += 1
+            elif t.status in ("OPEN", "FULL", "IN_PROGRESS"):
+                active_trips += 1
+                conf_bs = [b for b in t_bks if b.status == "CONFIRMED"]
+                trip_income = sum(b.total_price for b in conf_bs)
+                trip_paid = sum(b.total_price for b in conf_bs if b.is_paid)
+
+            b_list = []
+            for b in sorted(t_bks, key=lambda x: x.created_at):
+                b_list.append({
+                    "id": b.id,
+                    "passenger_id": b.passenger_id,
+                    "passenger_name": b.passenger.full_name if b.passenger else "Hành khách",
+                    "passenger_phone": b.passenger.phone if b.passenger else "",
+                    "booking_mode": b.booking_mode or "SHARED",
+                    "seats_booked": b.seats_booked,
+                    "segment_km": b.segment_km if b.segment_km is not None else t.distance_km,
+                    "route_start_pct": b.route_start_pct if b.route_start_pct is not None else 0.0,
+                    "route_end_pct": b.route_end_pct if b.route_end_pct is not None else 100.0,
+                    "pickup_name": b.pickup_name or t.origin_name,
+                    "dropoff_name": b.dropoff_name or t.dest_name,
+                    "total_price": b.total_price,
+                    "status": b.status,
+                    "is_paid": b.is_paid,
+                    "cancel_reason": b.cancel_reason,
+                    "created_at": iso_utc(b.created_at),
+                })
+
+            trips_detail.append({
+                "id": t.id,
+                "origin_name": t.origin_name,
+                "dest_name": t.dest_name,
+                "departure_time": iso_utc(t.departure_time),
+                "arrived_at": iso_utc(t.arrived_at),
+                "distance_km": t.distance_km,
+                "total_seats": t.total_seats,
+                "available_seats": t.available_seats,
+                "price_per_seat": t.price_per_seat,
+                "status": t.status,
+                "is_dispatched": bool(t.is_dispatched),
+                "cancel_reason": t.cancel_reason,
+                "vehicle_label": f"{t.vehicle.brand} {t.vehicle.model} · {t.vehicle.license_plate}" if t.vehicle else "",
+                "trip_income": trip_income,
+                "trip_paid": trip_paid,
+                "bookings_count": len(b_list),
+                "bookings": b_list,
+            })
+
+        reviews_q = (
+            db.query(Review)
+            .options(joinedload(Review.reviewer))
+            .filter(Review.reviewee_id == driver.id, Review.reviewer_role == "PASSENGER")
+            .order_by(Review.created_at.desc())
+            .limit(40)
+            .all()
+        )
+        reviews_out = [
+            {
+                "id": r.id,
+                "trip_id": r.trip_id,
+                "booking_id": r.booking_id,
+                "rating": r.rating,
+                "comment": r.comment,
+                "reviewer_name": r.reviewer.full_name if r.reviewer else "Hành khách",
+                "created_at": iso_utc(r.created_at),
+            }
+            for r in reviews_q
+        ]
+
+        return {
+            "driver": {
+                "id": driver.id,
+                "full_name": driver.full_name,
+                "email": driver.email,
+                "phone": driver.phone,
+                "department": driver.department,
+                "driver_status": driver.driver_status or "AVAILABLE",
+                "is_active": driver.is_active,
+                "rating_avg": driver.rating_avg,
+                "rating_count": driver.rating_count,
+                "created_at": iso_utc(driver.created_at),
+                "vehicles": [
+                    {
+                        "id": v.id,
+                        "license_plate": v.license_plate,
+                        "brand": v.brand,
+                        "model": v.model,
+                        "color": v.color,
+                        "seat_capacity": v.seat_capacity,
+                        "max_shared_seats": v.max_shared_seats,
+                        "year": v.year,
+                        "is_verified": v.is_verified,
+                    }
+                    for v in (driver.vehicles or [])
+                ],
+            },
+            "kpis": {
+                "total_trips": total_trips,
+                "completed_trips": completed_trips,
+                "active_trips": active_trips,
+                "cancelled_trips": cancelled_trips,
+                "dispatched_trips": dispatched_trips,
+                "passengers_carried": passengers_carried,
+                "distance_km": round(distance_km, 1),
+                "co2_saved_kg": round(seat_km * co2_per_km, 1),
+                "total_income": total_income,
+                "paid_income": paid_income,
+                "unpaid_income": max(0.0, total_income - paid_income),
+                "avg_income_per_trip": round(total_income / completed_trips, 0) if completed_trips else 0.0,
+                "occupancy_rate": round((fill_fin / cap_fin) * 100, 1) if cap_fin else 0.0,
+                "on_time_rate": round((ot_cnt / eta_cnt) * 100, 1) if eta_cnt else None,
+                "cancel_rate": round((cancelled_trips / total_trips) * 100, 1) if total_trips else 0.0,
+            },
+            "period_tables": {
+                "weekly": _aggregate_by_granularity(trips, bookings_by_trip, "week", tol_min),
+                "monthly": _aggregate_by_granularity(trips, bookings_by_trip, "month", tol_min),
+                "yearly": _aggregate_by_granularity(trips, bookings_by_trip, "year", tol_min),
+            },
+            "trips": trips_detail,
+            "reviews": reviews_out,
+        }
+
+    @staticmethod
+    def export_driver_csv(
+        db: Session,
+        driver_id: int,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+    ) -> str:
+        detail = ReportController.get_driver_detail(db, driver_id, date_from, date_to)
+        drv = detail["driver"]
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "Tài xế", "Số điện thoại", "Mã chuyến", "Nguồn chuyến", "Giờ khởi hành (VN)",
+            "Phương tiện", "Tuyến gốc", "Trạng thái chuyến", "Hành khách",
+            "Hình thức đặt", "Chặng khách đi", "Số km chặng", "Số chỗ", "Thành tiền (VNĐ)", "Thanh toán",
+        ])
+        for t in detail["trips"]:
+            dep_str = fmt_vn(datetime.fromisoformat(t["departure_time"].replace("Z", "")), True) if t["departure_time"] else ""
+            src_label = "Admin điều phối" if t["is_dispatched"] else "Tài xế tự đăng"
+            route_root = f"{t['origin_name']} -> {t['dest_name']}"
+            if not t["bookings"]:
+                writer.writerow([
+                    drv["full_name"], drv["phone"], t["id"], src_label, dep_str,
+                    t["vehicle_label"], route_root, t["status"], "(Chưa có khách)",
+                    "", "", t["distance_km"], 0, 0, "",
+                ])
+            else:
+                for b in t["bookings"]:
+                    mode_str = "Bao nguyên chuyến" if b["booking_mode"] == "CHARTER" else "Đi ghép chặng"
+                    seg_str = f"{b['pickup_name']} -> {b['dropoff_name']}"
+                    paid_str = "Đã thu" if b["is_paid"] else "Chờ thu"
+                    writer.writerow([
+                        drv["full_name"], drv["phone"], t["id"], src_label, dep_str,
+                        t["vehicle_label"], route_root, t["status"], b["passenger_name"],
+                        mode_str, seg_str, b["segment_km"], b["seats_booked"], int(b["total_price"]), paid_str,
+                    ])
         return buf.getvalue()

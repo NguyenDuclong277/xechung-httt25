@@ -658,6 +658,18 @@ class RideRequestService:
     def create(db: Session, user: User, data) -> RideRequest:
         if data.depart_to <= data.depart_from:
             raise HTTPException(400, "Thời gian kết thúc phải sau thời gian bắt đầu")
+        from app.services.pricing import SegmentPricingService
+        mode = (getattr(data, "booking_mode", None) or "SHARED").upper()
+        quote = SegmentPricingService.quote_standalone_request(
+            db,
+            data.origin_lat,
+            data.origin_lng,
+            data.dest_lat,
+            data.dest_lng,
+            data.seats,
+            mode,
+            data.depart_from,
+        )
         rr = RideRequest(
             user_id=user.id,
             origin_name=data.origin_name.strip(),
@@ -669,6 +681,9 @@ class RideRequestService:
             depart_from=data.depart_from,
             depart_to=data.depart_to,
             seats=data.seats,
+            booking_mode=mode,
+            distance_km=float(quote["distance_km"]),
+            estimated_price=float(quote["estimated_price"]),
             note=data.note,
             status="OPEN",
         )

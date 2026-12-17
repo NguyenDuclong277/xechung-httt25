@@ -146,10 +146,13 @@ export default function BookingsPage() {
 
   // Modal Sửa chỗ đã đặt (của Hành khách)
   const [editBookingModal, setEditBookingModal] = useState(null);
+  const [editBkMode, setEditBkMode] = useState("SHARED");
   const [editBkSeats, setEditBkSeats] = useState(1);
   const [editBkPickup, setEditBkPickup] = useState(null);
   const [editBkDropoff, setEditBkDropoff] = useState(null);
   const [editBkNote, setEditBkNote] = useState("");
+  const [editBkQuote, setEditBkQuote] = useState(null);
+  const [togglingDriverStatus, setTogglingDriverStatus] = useState(false);
 
   useEffect(() => {
     if (!focusTripId && !focusBookingId) {
@@ -389,6 +392,7 @@ export default function BookingsPage() {
 
   const openEditBooking = (b) => {
     setEditBookingModal(b);
+    setEditBkMode(b.booking_mode || "SHARED");
     setEditBkSeats(b.seats_booked);
     setEditBkPickup({
       label: b.pickup_name || b.trip?.origin_name || "",
@@ -403,11 +407,68 @@ export default function BookingsPage() {
     setEditBkNote(b.pickup_note || "");
   };
 
+  useEffect(() => {
+    if (!editBookingModal?.trip_id) {
+      setEditBkQuote(null);
+      return;
+    }
+    let cancelled = false;
+    apiClient
+      .post("/api/bookings/quote", {
+        trip_id: editBookingModal.trip_id,
+        seats_booked: Number(editBkSeats) || 1,
+        booking_mode: editBkMode,
+        pickup_lat: editBkPickup?.lat ?? editBookingModal.trip?.origin_lat,
+        pickup_lng: editBkPickup?.lng ?? editBookingModal.trip?.origin_lng,
+        dropoff_lat: editBkDropoff?.lat ?? editBookingModal.trip?.dest_lat,
+        dropoff_lng: editBkDropoff?.lng ?? editBookingModal.trip?.dest_lng,
+      })
+      .then((res) => {
+        if (!cancelled) setEditBkQuote(res.data);
+      })
+      .catch(() => {
+        if (!cancelled) setEditBkQuote(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    editBookingModal?.id,
+    editBkMode,
+    editBkSeats,
+    editBkPickup?.lat,
+    editBkPickup?.lng,
+    editBkDropoff?.lat,
+    editBkDropoff?.lng,
+  ]);
+
+  const toggleMyDriverStatus = async () => {
+    if (!user) return;
+    setTogglingDriverStatus(true);
+    const nextStatus = user.driver_status === "BUSY" ? "AVAILABLE" : "BUSY";
+    try {
+      await apiClient.put("/api/auth/driver-status", { driver_status: nextStatus });
+      await refreshProfile();
+      showToast(
+        nextStatus === "AVAILABLE" ? "Đã bật Sẵn sàng nhận điều phối" : "Đã chuyển sang Tạm nghỉ nhận điều phối",
+        nextStatus === "AVAILABLE"
+          ? "Quản trị viên có thể điều phối giao chuyến mới cho bạn."
+          : "Bạn tạm ngừng nhận các chuyến điều phối mới từ Quản trị viên.",
+        "success"
+      );
+    } catch (err) {
+      showToast("Không thể đổi trạng thái", err.response?.data?.detail || "", "error");
+    } finally {
+      setTogglingDriverStatus(false);
+    }
+  };
+
   const doSaveEditBooking = async (e) => {
     e.preventDefault();
     if (!editBookingModal) return;
     try {
       const payload = {
+        booking_mode: editBkMode,
         seats_booked: Number(editBkSeats),
         pickup_name: editBkPickup?.label || editBookingModal.pickup_name || editBookingModal.trip?.origin_name,
         dropoff_name: editBkDropoff?.label || editBookingModal.dropoff_name || editBookingModal.trip?.dest_name,
@@ -586,12 +647,31 @@ export default function BookingsPage() {
           </div>
 
           {activeTab === "driver" && (
-            <button
-              type="button" onClick={() => navigate("/post-trip")}
-              className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm"
-            >
-              <PlusCircle className="w-4 h-4" /> Đăng chuyến mới
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={togglingDriverStatus}
+                onClick={toggleMyDriverStatus}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold border transition ${
+                  user?.driver_status === "BUSY"
+                    ? "bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300"
+                    : "bg-emerald-50 dark:bg-emerald-500/15 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300"
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    user?.driver_status === "BUSY" ? "bg-slate-400" : "bg-emerald-500"
+                  }`}
+                />
+                {user?.driver_status === "BUSY" ? "Tạm nghỉ điều phối" : "Sẵn sàng nhận điều phối"}
+              </button>
+              <button
+                type="button" onClick={() => navigate("/post-trip")}
+                className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm"
+              >
+                <PlusCircle className="w-4 h-4" /> Đăng chuyến mới
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -687,6 +767,11 @@ export default function BookingsPage() {
                         </span>
                       )}
                       <span className={`text-xs font-bold px-3 py-1 rounded-full ${badge.cls}`}>{badge.label}</span>
+                      {trip.is_dispatched && (
+                        <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-purple-100 dark:bg-purple-500/20 text-purple-700 dark:text-purple-300">
+                          Admin điều phối
+                        </span>
+                      )}
                       <span className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1">
                         <Clock className="w-3.5 h-3.5 text-blue-500" />
                         {trip.distance_km} km · ~{formatDuration(trip.est_duration_sec)} · Dự kiến đến <strong>{formatTimeVN(eta)}</strong>
@@ -811,7 +896,8 @@ export default function BookingsPage() {
                                     {b.passenger?.pax_rating_avg}
                                   </span>
                                   <span className="font-bold text-blue-600 dark:text-blue-400">
-                                    · {b.seats_booked} ghế ({b.total_price.toLocaleString("vi-VN")}đ)
+                                    · {b.booking_mode === "CHARTER" ? "Bao nguyên chuyến" : `${b.seats_booked} người đi ghép`}
+                                    {b.segment_km != null ? ` · ${b.segment_km} km` : ""} ({b.total_price.toLocaleString("vi-VN")}đ)
                                   </span>
                                   {b.is_paid && (
                                     <span className="px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold text-[10px]">
@@ -991,6 +1077,19 @@ export default function BookingsPage() {
                         <span className="text-xs font-bold text-slate-500">{formatDateTimeVN(b.trip?.departure_time)}</span>
                       )}
                       <span className={`text-xs font-bold px-3 py-1 rounded-full ${st.cls}`}>{st.label}</span>
+                      <span className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
+                        b.booking_mode === "CHARTER"
+                          ? "bg-purple-100 dark:bg-purple-500/20 text-purple-700 dark:text-purple-300"
+                          : "bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                      }`}>
+                        {b.booking_mode === "CHARTER" ? "Bao nguyên chuyến" : `Đi ghép · ${b.seats_booked} người`}
+                        {b.segment_km != null ? ` · ${b.segment_km} km` : ""}
+                      </span>
+                      {b.trip?.is_dispatched && (
+                        <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-purple-50 dark:bg-purple-500/15 text-purple-700 dark:text-purple-300">
+                          Chuyến điều phối
+                        </span>
+                      )}
                       {b.is_paid && (
                         <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-bold">
                           Đã thanh toán
@@ -998,7 +1097,7 @@ export default function BookingsPage() {
                       )}
                     </div>
                     <span className="text-base font-extrabold text-amber-600 dark:text-amber-400">
-                      {b.total_price.toLocaleString("vi-VN")}đ · {b.seats_booked} ghế
+                      {b.total_price.toLocaleString("vi-VN")}đ
                     </span>
                   </div>
 
@@ -1227,8 +1326,27 @@ export default function BookingsPage() {
         {editBookingModal && (
           <form onSubmit={doSaveEditBooking} className="space-y-3.5">
             <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              Quản lý & Thay đổi chỗ đã đặt
+              Thay đổi lộ trình đón trả & Hình thức đặt chuyến
             </h3>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { k: "SHARED", title: "Đi ghép theo chặng" },
+                { k: "CHARTER", title: "Bao nguyên chuyến" },
+              ].map((m) => (
+                <button
+                  key={m.k}
+                  type="button"
+                  onClick={() => setEditBkMode(m.k)}
+                  className={`px-3 py-2 rounded-xl border text-xs font-bold transition ${
+                    editBkMode === m.k
+                      ? "border-blue-600 bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300"
+                      : "border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                  }`}
+                >
+                  {m.title}
+                </button>
+              ))}
+            </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Điểm đón của bạn</label>
               <PlaceSearchInput
@@ -1245,6 +1363,16 @@ export default function BookingsPage() {
                 accentColor="rose"
               />
             </div>
+            {editBkQuote && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
+                <span className="text-slate-600 dark:text-slate-300">
+                  Quãng đường mới: <strong>{editBkQuote.segment_km} km</strong>
+                </span>
+                <span className="font-extrabold text-amber-600 dark:text-amber-400">
+                  Cước mới: {editBkQuote.total_price.toLocaleString("vi-VN")}đ
+                </span>
+              </div>
+            )}
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold">
                 Số lượng ghế đặt (Tối đa {(editBookingModal.trip?.available_seats || 0) + editBookingModal.seats_booked} ghế)

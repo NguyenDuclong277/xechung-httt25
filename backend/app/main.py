@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 from app.core.config import SETTING_DEFS
 from app.core.database import Base, SessionLocal, engine
@@ -99,13 +99,28 @@ def _import_initial_snapshot() -> bool:
 
 
 def _ensure_bootstrap_data() -> None:
-    """Khởi tạo dữ liệu khi CSDL hoàn toàn trống (ưu tiên nạp snapshot đầy đủ cho Render/Docker mới)."""
+    """Khởi tạo dữ liệu khi CSDL trống hoặc tự nạp dữ liệu mẫu mới nếu toàn bộ chuyến cũ trên Render đã hết hạn."""
     db = SessionLocal()
+    has_users = False
+    has_active_trips = False
     try:
-        if db.query(User).count() > 0:
-            return
+        has_users = db.query(User).count() > 0
+        if has_users:
+            ExpiryService.sweep(db)
+            has_active_trips = (
+                db.query(Trip).filter(Trip.status.in_(("OPEN", "FULL", "IN_PROGRESS"))).count() > 0
+            )
     finally:
         db.close()
+
+    if has_users:
+        if not has_active_trips:
+            from app.services.demo_seed import seed_demo_data
+
+            log.info("CSDL hiện không còn chuyến xe đang mở -> Tự động làm mới bộ dữ liệu mẫu Demo.")
+            seed_demo_data()
+            SettingsService.invalidate()
+        return
 
     if _import_initial_snapshot():
         SettingsService.invalidate()
@@ -160,10 +175,60 @@ async def _expiry_worker():
             log.warning("Expiry worker lỗi: %s", exc)
 
 
+def _ensure_schema_upgrades() -> None:
+    """Tự động bổ sung các cột mới an toàn cho CSDL đã tồn tại (SQL Server, PostgreSQL, SQLite)."""
+    insp = inspect(engine)
+    dialect = engine.dialect.name
+    bool_false = "0" if dialect in ("mssql", "sqlite") else "FALSE"
+    bool_type = "BIT" if dialect == "mssql" else "BOOLEAN"
+
+    specs = {
+        "users": [
+            ("driver_status", "VARCHAR(20) NOT NULL DEFAULT 'AVAILABLE'"),
+        ],
+        "trips": [
+            ("is_dispatched", f"{bool_type} NOT NULL DEFAULT {bool_false}"),
+            ("dispatched_by_id", "INT NULL"),
+        ],
+        "bookings": [
+            ("booking_mode", "VARCHAR(20) NOT NULL DEFAULT 'SHARED'"),
+            ("segment_km", "FLOAT NULL"),
+            ("route_start_pct", "FLOAT NOT NULL DEFAULT 0.0"),
+            ("route_end_pct", "FLOAT NOT NULL DEFAULT 100.0"),
+        ],
+        "ride_requests": [
+            ("booking_mode", "VARCHAR(20) NOT NULL DEFAULT 'SHARED'"),
+            ("distance_km", "FLOAT NOT NULL DEFAULT 0.0"),
+            ("estimated_price", "FLOAT NOT NULL DEFAULT 0.0"),
+            ("assigned_trip_id", "INT NULL"),
+        ],
+    }
+
+    existing_tables = {t.lower(): t for t in insp.get_table_names()}
+    add_kw = "ADD" if dialect == "mssql" else "ADD COLUMN"
+    with engine.begin() as conn:
+        for tbl_lower, cols in specs.items():
+            if tbl_lower not in existing_tables:
+                continue
+            actual_tbl = existing_tables[tbl_lower]
+            existing_cols = {c["name"].lower() for c in insp.get_columns(actual_tbl)}
+            for col_name, col_ddl in cols:
+                if col_name.lower() not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE {actual_tbl} {add_kw} {col_name} {col_ddl}"))
+
+
+try:
+    Base.metadata.create_all(bind=engine)
+    _ensure_schema_upgrades()
+except Exception as _boot_exc:
+    log.debug("Bỏ qua kiểm tra schema sớm khi import: %s", _boot_exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
         Base.metadata.create_all(bind=engine)
+        _ensure_schema_upgrades()
         _ensure_bootstrap_data()
     except Exception as exc:
         log.warning("Chưa thể kết nối CSDL khi khởi động: %s", exc)

@@ -29,6 +29,7 @@ class User(Base):
     rating_count = Column(Integer, default=0, nullable=False)
     pax_rating_avg = Column(Float, default=0.0, nullable=False)  # uy tín với vai trò HÀNH KHÁCH
     pax_rating_count = Column(Integer, default=0, nullable=False)
+    driver_status = Column(String(20), default="AVAILABLE", nullable=False)  # AVAILABLE | BUSY
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
@@ -99,6 +100,8 @@ class Trip(Base):
     notes = Column(Unicode(500), nullable=True)
     status = Column(String(20), default="OPEN", nullable=False, index=True)
     cancel_reason = Column(Unicode(255), nullable=True)
+    is_dispatched = Column(Boolean, default=False, nullable=False)
+    dispatched_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     # --- Lộ trình & thời gian dự kiến (định tuyến) ---
     distance_km = Column(Float, default=0.0, nullable=False)
@@ -166,6 +169,10 @@ class Booking(Base):
     passenger_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     seats_booked = Column(Integer, nullable=False)
     total_price = Column(Float, nullable=False)
+    booking_mode = Column(String(20), default="SHARED", nullable=False)  # SHARED | CHARTER
+    segment_km = Column(Float, nullable=True)
+    route_start_pct = Column(Float, default=0.0, nullable=False)
+    route_end_pct = Column(Float, default=100.0, nullable=False)
 
     pickup_name = Column(Unicode(255), nullable=True)
     pickup_lat = Column(Float, nullable=True)
@@ -277,8 +284,12 @@ class RideRequest(Base):
     depart_from = Column(DateTime, nullable=False)  # UTC
     depart_to = Column(DateTime, nullable=False)
     seats = Column(Integer, default=1, nullable=False)
+    booking_mode = Column(String(20), default="SHARED", nullable=False)  # SHARED | CHARTER
+    distance_km = Column(Float, default=0.0, nullable=False)
+    estimated_price = Column(Float, default=0.0, nullable=False)
+    assigned_trip_id = Column(Integer, ForeignKey("trips.id"), nullable=True)
     note = Column(Unicode(300), nullable=True)
-    status = Column(String(12), default="OPEN", nullable=False)  # OPEN | CLOSED | EXPIRED
+    status = Column(String(12), default="OPEN", nullable=False)  # OPEN | DISPATCHED | CLOSED | EXPIRED
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
     user = relationship("User")

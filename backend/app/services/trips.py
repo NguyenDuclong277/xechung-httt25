@@ -592,7 +592,9 @@ class TripController:
         r_km = radius_km if radius_km is not None else settings["search_default_radius_km"]
         now = utcnow()
 
-        q = db.query(Trip).options(joinedload(Trip.driver), joinedload(Trip.vehicle))
+        q = db.query(Trip).options(
+            joinedload(Trip.driver), joinedload(Trip.vehicle), joinedload(Trip.bookings)
+        )
 
         if driver_id is not None:
             q = q.filter(Trip.driver_id == driver_id)
@@ -651,6 +653,21 @@ class TripController:
                         match_info = {"type": "CORRIDOR", "pickup_distance_km": round(corr[0], 2), "drop_distance_km": round(corr[1], 2)}
                     else:
                         continue
+                # Kiểm tra đúng đoạn đường khách tìm còn đủ chỗ trống & tính sẵn giá theo km chặng đó
+                from app.services.pricing import SegmentPricingService
+                try:
+                    seg = SegmentPricingService.measure_segment_on_trip(t, origin_lat, origin_lng, dest_lat, dest_lng)
+                    if not include_past and driver_id is None:
+                        avail_seg = SegmentPricingService.available_seats_for_segment(t, seg["start_pct"], seg["end_pct"])
+                        if avail_seg < min_seats:
+                            continue
+                    fare_seg = SegmentPricingService.calculate_trip_booking_fare(
+                        t, seg["segment_km"], seg["ratio"], 1, "SHARED", settings
+                    )
+                    match_info["segment_km"] = seg["segment_km"]
+                    match_info["segment_unit_price"] = fare_seg["unit_price"]
+                except HTTPException:
+                    continue
             elif has_o_geo:
                 d1 = haversine_km(origin_lat, origin_lng, t.origin_lat, t.origin_lng)
                 pts = decode_polyline(t.route_polyline or "")

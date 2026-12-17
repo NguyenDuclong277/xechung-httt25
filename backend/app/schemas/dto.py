@@ -71,8 +71,13 @@ class UserOut(UserPublic):
     email: str
     phone: str
     role: str
+    driver_status: str = "AVAILABLE"
     is_active: bool
     created_at: UTCDateTime
+
+
+class DriverStatusUpdate(BaseModel):
+    driver_status: str = Field(..., pattern="^(AVAILABLE|BUSY)$")
 
 
 class TokenResponse(BaseModel):
@@ -207,6 +212,8 @@ class MatchInfo(BaseModel):
     type: str  # ENDPOINT | CORRIDOR | TEXT
     pickup_distance_km: Optional[float] = None
     drop_distance_km: Optional[float] = None
+    segment_km: Optional[float] = None
+    segment_unit_price: Optional[float] = None
 
 
 class TripOut(ORM):
@@ -227,6 +234,8 @@ class TripOut(ORM):
     notes: Optional[str] = None
     status: str
     cancel_reason: Optional[str] = None
+    is_dispatched: bool = False
+    dispatched_by_id: Optional[int] = None
     distance_km: float
     route_distance_m: float
     route_duration_sec: float
@@ -282,6 +291,7 @@ class CloneResult(BaseModel):
 class BookingCreate(BaseModel):
     trip_id: int
     seats_booked: int = Field(..., ge=1, le=32)
+    booking_mode: str = Field("SHARED", pattern="^(SHARED|CHARTER)$")
     pickup_name: Optional[str] = Field(None, max_length=255)
     pickup_lat: Optional[float] = Field(None, ge=-90, le=90)
     pickup_lng: Optional[float] = Field(None, ge=-180, le=180)
@@ -293,6 +303,7 @@ class BookingCreate(BaseModel):
 
 class BookingUpdate(BaseModel):
     seats_booked: Optional[int] = Field(None, ge=1, le=32)
+    booking_mode: Optional[str] = Field(None, pattern="^(SHARED|CHARTER)$")
     pickup_name: Optional[str] = Field(None, max_length=255)
     pickup_lat: Optional[float] = Field(None, ge=-90, le=90)
     pickup_lng: Optional[float] = Field(None, ge=-180, le=180)
@@ -300,6 +311,33 @@ class BookingUpdate(BaseModel):
     dropoff_lat: Optional[float] = Field(None, ge=-90, le=90)
     dropoff_lng: Optional[float] = Field(None, ge=-180, le=180)
     pickup_note: Optional[str] = Field(None, max_length=255)
+
+
+class BookingQuoteRequest(BaseModel):
+    trip_id: int
+    seats_booked: int = Field(1, ge=1, le=32)
+    booking_mode: str = Field("SHARED", pattern="^(SHARED|CHARTER)$")
+    pickup_lat: Optional[float] = Field(None, ge=-90, le=90)
+    pickup_lng: Optional[float] = Field(None, ge=-180, le=180)
+    dropoff_lat: Optional[float] = Field(None, ge=-90, le=90)
+    dropoff_lng: Optional[float] = Field(None, ge=-180, le=180)
+
+
+class BookingQuoteOut(BaseModel):
+    trip_id: int
+    booking_mode: str
+    seats_booked: int
+    segment_km: float
+    trip_km: float
+    ratio: float
+    start_pct: float
+    end_pct: float
+    available_seats_on_segment: int
+    can_book_segment: bool
+    unit_price: float
+    total_price: float
+    full_route_compare_price: float
+    saved_vs_full_route: float
 
 
 class BookingReason(BaseModel):
@@ -329,7 +367,10 @@ class CoPassengerOut(BaseModel):
     id: int
     full_name: str
     seats_booked: int
+    booking_mode: str = "SHARED"
+    segment_km: Optional[float] = None
     pickup_name: Optional[str] = None
+    dropoff_name: Optional[str] = None
     pax_rating_avg: float = 5.0
 
 
@@ -339,6 +380,10 @@ class TripBookingItemOut(ORM):
     passenger_id: int
     seats_booked: int
     total_price: float
+    booking_mode: str = "SHARED"
+    segment_km: Optional[float] = None
+    route_start_pct: float = 0.0
+    route_end_pct: float = 100.0
     pickup_name: Optional[str] = None
     pickup_lat: Optional[float] = None
     pickup_lng: Optional[float] = None
@@ -455,8 +500,19 @@ class RideRequestCreate(BaseModel):
     dest_lng: float
     depart_from: UTCDateTime
     depart_to: UTCDateTime
-    seats: int = Field(1, ge=1, le=10)
+    seats: int = Field(1, ge=1, le=32)
+    booking_mode: str = Field("SHARED", pattern="^(SHARED|CHARTER)$")
     note: Optional[str] = Field(None, max_length=300)
+
+
+class RideRequestQuoteIn(BaseModel):
+    origin_lat: float = Field(..., ge=-90, le=90)
+    origin_lng: float = Field(..., ge=-180, le=180)
+    dest_lat: float = Field(..., ge=-90, le=90)
+    dest_lng: float = Field(..., ge=-180, le=180)
+    seats: int = Field(1, ge=1, le=32)
+    booking_mode: str = Field("SHARED", pattern="^(SHARED|CHARTER)$")
+    departure_time: Optional[UTCDateTime] = None
 
 
 class RideRequestOut(ORM):
@@ -471,6 +527,10 @@ class RideRequestOut(ORM):
     depart_from: UTCDateTime
     depart_to: UTCDateTime
     seats: int
+    booking_mode: str = "SHARED"
+    distance_km: float = 0.0
+    estimated_price: float = 0.0
+    assigned_trip_id: Optional[int] = None
     note: Optional[str] = None
     status: str
     created_at: UTCDateTime
@@ -479,3 +539,23 @@ class RideRequestOut(ORM):
 
 class InviteIn(BaseModel):
     trip_id: int
+
+
+# ==================== ADMIN DISPATCH ====================
+class DispatchCreateTripIn(BaseModel):
+    request_ids: List[int] = Field(..., min_length=1, max_length=20)
+    driver_id: int
+    vehicle_id: int
+    departure_time: Optional[UTCDateTime] = None
+    notes: Optional[str] = Field(None, max_length=500)
+
+
+class DispatchAssignRequestIn(BaseModel):
+    request_id: int
+    trip_id: int
+
+
+class DispatchReassignDriverIn(BaseModel):
+    driver_id: int
+    vehicle_id: int
+    reason: str = Field(..., min_length=2, max_length=255)

@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
-import apiClient from "../api/client";
+import { useSearchParams } from "react-router-dom";
+import apiClient, { formatDateTimeVN } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import {
   BarChart3,
@@ -15,6 +16,11 @@ import {
   Filter,
   Car,
   Navigation,
+  ChevronDown,
+  ChevronUp,
+  Search,
+  Phone,
+  Mail,
 } from "lucide-react";
 
 function formatShortMoney(val) {
@@ -211,15 +217,38 @@ function UnifiedIncomeBarChart({
 
 export default function ReportsPage() {
   const { user, activeRole, setActiveRole, showToast } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const isAdmin = user?.role === "ADMIN";
   const isDriverMode = activeRole === "driver";
 
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
-  const [selectedDriverId, setSelectedDriverId] = useState("");
+  const [selectedDriverId, setSelectedDriverId] = useState(() => searchParams.get("driver_id") || "");
+  const [driverSearch, setDriverSearch] = useState("");
+  const [driverDetail, setDriverDetail] = useState(null);
+  const [driverDetailLoading, setDriverDetailLoading] = useState(false);
+  const [driverTripStatusFilter, setDriverTripStatusFilter] = useState("ALL");
+  const [expandedTripIds, setExpandedTripIds] = useState({});
   const [personal, setPersonal] = useState(null);
   const [system, setSystem] = useState(null);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const qId = searchParams.get("driver_id") || "";
+    if (qId && qId !== String(selectedDriverId)) {
+      setSelectedDriverId(qId);
+    }
+  }, [searchParams]);
+
+  const handleSelectDriver = (drvId) => {
+    const val = drvId ? String(drvId) : "";
+    setSelectedDriverId(val);
+    if (val) {
+      setSearchParams({ driver_id: val }, { replace: true });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
+  };
 
   const loadReports = async (overrideDriverId = selectedDriverId, overrides = {}) => {
     const f = { dateFrom, dateTo, ...overrides };
@@ -253,6 +282,57 @@ export default function ReportsPage() {
       loadReports(selectedDriverId);
     }
   }, [isAdmin, isDriverMode, selectedDriverId]);
+
+  useEffect(() => {
+    if (!isAdmin || !selectedDriverId) {
+      setDriverDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setDriverDetailLoading(true);
+    apiClient
+      .get(`/api/reports/admin/drivers/${selectedDriverId}`, {
+        params: { date_from: dateFrom || undefined, date_to: dateTo || undefined },
+      })
+      .then((res) => {
+        if (!cancelled) {
+          setDriverDetail(res.data);
+          // Tự mở sẵn chuyến đầu tiên có khách để Admin thấy ngay chặng & giá khách
+          const firstWithBookings = (res.data.trips || []).find((t) => (t.bookings || []).length > 0);
+          setExpandedTripIds(firstWithBookings ? { [firstWithBookings.id]: true } : {});
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDriverDetail(null);
+      })
+      .finally(() => {
+        if (!cancelled) setDriverDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, selectedDriverId, dateFrom, dateTo]);
+
+  const handleExportDriverCsv = async (drvId, drvName) => {
+    try {
+      const res = await apiClient.get(`/api/reports/admin/drivers/${drvId}/export.csv`, {
+        params: { date_from: dateFrom || undefined, date_to: dateTo || undefined },
+        responseType: "blob",
+      });
+      const url = window.URL.createObjectURL(new Blob([res.data]));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `thong_ke_tai_xe_${drvId}_${(drvName || "").replace(/\s+/g, "_")}.csv`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      showToast("Không thể xuất báo cáo riêng của tài xế", "", "error");
+    }
+  };
+
+  const toggleExpandTrip = (tripId) => {
+    setExpandedTripIds((prev) => ({ ...prev, [tripId]: !prev[tripId] }));
+  };
 
   const handleExportCsv = async () => {
     try {
@@ -572,7 +652,7 @@ export default function ReportsPage() {
               </span>
               <select
                 value={selectedDriverId}
-                onChange={(e) => setSelectedDriverId(e.target.value)}
+                onChange={(e) => handleSelectDriver(e.target.value)}
                 className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1E293B] font-bold text-slate-800 dark:text-slate-100"
               >
                 <option value="">Tất cả tài xế trong ứng dụng</option>
@@ -584,7 +664,7 @@ export default function ReportsPage() {
               </select>
               {selectedDriverId && (
                 <button
-                  onClick={() => setSelectedDriverId("")}
+                  onClick={() => handleSelectDriver("")}
                   className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold"
                 >
                   Xem lại toàn ứng dụng
@@ -642,19 +722,395 @@ export default function ReportsPage() {
             </div>
           )}
 
-          {/* Biểu đồ cột so sánh thu nhập giữa các tài xế (Chạm vào cột để lọc riêng tài xế đó) */}
+          {/* Biểu đồ cột so sánh thu nhập giữa các tài xế (Chạm vào cột để xem chi tiết tài xế đó) */}
           <UnifiedIncomeBarChart
             title="Thu nhập theo từng tài xế"
-            description="Chạm vào cột của một tài xế bất kỳ để xem riêng biểu đồ thu nhập theo tuần, theo tháng và theo năm của tài xế đó"
+            description="Chạm vào cột hoặc bấm nút 'Xem chi tiết' ở bảng bên dưới để mở hồ sơ thống kê chi tiết từng chuyến và từng chặng khách của tài xế đó"
             icon={Users}
             accentClass="bg-amber-50 dark:bg-amber-500/15 text-amber-600"
             barColorClass="bg-amber-500"
             items={driverBarItems}
             selectedKey={selectedDriverId}
             onSelectBar={(item) =>
-              setSelectedDriverId(String(selectedDriverId) === String(item.key) ? "" : String(item.key))
+              handleSelectDriver(String(selectedDriverId) === String(item.key) ? "" : String(item.key))
             }
           />
+
+          {/* BẢNG DANH SÁCH HIỆU SUẤT TOÀN BỘ TÀI XẾ CHO ADMIN */}
+          <div className="bg-white dark:bg-[#1E293B] rounded-2xl p-5 shadow-sm border border-slate-100 dark:border-slate-700/70 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Bảng tổng hợp hiệu suất từng Tài xế ({(system.driver_income_table || []).length} tài xế)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Bấm "Xem chi tiết" vào bất kỳ tài xế nào để kiểm tra phương tiện, từng chuyến xe, từng hành khách theo chặng và đánh giá thực tế
+                </p>
+              </div>
+              <div className="relative w-full sm:w-64">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={driverSearch}
+                  onChange={(e) => setDriverSearch(e.target.value)}
+                  placeholder="Tìm tên, SĐT hoặc biển số..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0F172A]"
+                />
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-100 dark:border-slate-700 text-slate-500 uppercase">
+                    <th className="py-2.5 px-3">Tài xế</th>
+                    <th className="py-2.5 px-3">Phương tiện</th>
+                    <th className="py-2.5 px-3 text-center">Chuyến (Xong / Hủy)</th>
+                    <th className="py-2.5 px-3 text-center">Đúng giờ</th>
+                    <th className="py-2.5 px-3 text-center">Lấp đầy</th>
+                    <th className="py-2.5 px-3 text-right">Tổng doanh thu</th>
+                    <th className="py-2.5 px-3 text-center">Uy tín</th>
+                    <th className="py-2.5 px-3 text-right">Chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
+                  {(system.driver_income_table || [])
+                    .filter((d) => {
+                      const q = driverSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        (d.full_name || "").toLowerCase().includes(q) ||
+                        (d.phone || "").toLowerCase().includes(q) ||
+                        (d.vehicles_summary || "").toLowerCase().includes(q)
+                      );
+                    })
+                    .map((d) => {
+                      const activeRow = String(selectedDriverId) === String(d.driver_id);
+                      return (
+                        <tr
+                          key={d.driver_id}
+                          className={`transition ${
+                            activeRow
+                              ? "bg-blue-50/70 dark:bg-blue-900/20"
+                              : "hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                          }`}
+                        >
+                          <td className="py-3 px-3">
+                            <p className="font-bold text-slate-900 dark:text-white">{d.full_name}</p>
+                            <p className="text-[11px] text-slate-500">{d.phone}</p>
+                          </td>
+                          <td className="py-3 px-3 text-slate-600 dark:text-slate-300 max-w-[200px] truncate">
+                            {d.vehicles_summary || `${d.vehicles_count || 0} xe`}
+                          </td>
+                          <td className="py-3 px-3 text-center font-semibold">
+                            <span className="text-emerald-600 dark:text-emerald-400">{d.completed_trips}</span>
+                            {" / "}
+                            <span className="text-rose-500">{d.cancelled_trips}</span>
+                            <span className="text-slate-400 block text-[10px]">Tổng {d.total_trips} chuyến</span>
+                          </td>
+                          <td className="py-3 px-3 text-center font-semibold">
+                            {d.on_time_rate != null ? `${d.on_time_rate}%` : "--"}
+                          </td>
+                          <td className="py-3 px-3 text-center font-semibold">
+                            {d.occupancy_rate || 0}%
+                          </td>
+                          <td className="py-3 px-3 text-right">
+                            <p className="font-extrabold text-emerald-600 dark:text-emerald-400">
+                              {(d.total_income || 0).toLocaleString("vi-VN")}đ
+                            </p>
+                            <p className="text-[10px] text-slate-400">
+                              Đã thu {(d.paid_income || 0).toLocaleString("vi-VN")}đ
+                            </p>
+                          </td>
+                          <td className="py-3 px-3 text-center font-bold text-amber-500">
+                            {d.rating_count > 0 ? `${d.rating_avg} ★` : "--"}
+                          </td>
+                          <td className="py-3 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectDriver(activeRow ? "" : d.driver_id)}
+                              className={`px-3 py-1.5 rounded-xl font-bold transition ${
+                                activeRow
+                                  ? "bg-slate-800 text-white dark:bg-white dark:text-slate-900"
+                                  : "bg-blue-600 hover:bg-blue-700 text-white"
+                              }`}
+                            >
+                              {activeRow ? "Đang xem" : "Xem chi tiết"}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* KHUNG XEM CHI TIẾT TỪNG TÀI XẾ (HIỆN KHI ADMIN CHỌN 1 TÀI XẾ) */}
+          {selectedDriverId && (
+            <div className="bg-white dark:bg-[#1E293B] rounded-3xl p-5 sm:p-6 shadow-md border-2 border-blue-500/40 dark:border-blue-500/40 space-y-6">
+              {driverDetailLoading || !driverDetail ? (
+                <p className="py-8 text-center text-xs text-slate-400">
+                  Đang tải hồ sơ thống kê chi tiết của tài xế...
+                </p>
+              ) : (
+                <>
+                  {/* 1. Đầu trang Hồ sơ Tài xế & Danh sách Phương tiện */}
+                  <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-700">
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2.5 py-0.5 rounded-full bg-blue-600 text-white text-[11px] font-bold">
+                          Hồ sơ chi tiết Tài xế #{driverDetail.driver.id}
+                        </span>
+                        <h3 className="text-lg font-extrabold text-slate-900 dark:text-white">
+                          {driverDetail.driver.full_name}
+                        </h3>
+                        {driverDetail.driver.rating_count > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 text-xs font-bold">
+                            <Star className="w-3.5 h-3.5 fill-amber-400" />
+                            {driverDetail.driver.rating_avg} ({driverDetail.driver.rating_count} đánh giá)
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-3">
+                        <span className="inline-flex items-center gap-1">
+                          <Phone className="w-3.5 h-3.5" /> {driverDetail.driver.phone}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Mail className="w-3.5 h-3.5" /> {driverDetail.driver.email}
+                        </span>
+                        {driverDetail.driver.department && <span>· {driverDetail.driver.department}</span>}
+                      </p>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {(driverDetail.driver.vehicles || []).map((v) => (
+                          <span
+                            key={v.id}
+                            className="px-3 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                          >
+                            🚘 {v.brand} {v.model} · <strong>{v.license_plate}</strong> ({v.seat_capacity} chỗ ·{" "}
+                            {v.is_verified ? "Đã xác minh" : "Chưa xác minh"})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleExportDriverCsv(driverDetail.driver.id, driverDetail.driver.full_name)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Xuất Excel riêng Tài xế này
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectDriver("")}
+                        className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
+                      >
+                        Đóng chi tiết
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 2. Sáu chỉ số KPI vận hành & tài chính của Tài xế */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+                    <div className="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-500/10 border border-blue-100 dark:border-blue-800/60">
+                      <span className="text-slate-500 dark:text-slate-400">Tổng doanh thu</span>
+                      <p className="text-base font-extrabold text-blue-700 dark:text-blue-300 mt-1">
+                        {driverDetail.kpis.total_income.toLocaleString("vi-VN")}đ
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-emerald-50/70 dark:bg-emerald-500/10 border border-emerald-100 dark:border-emerald-800/60">
+                      <span className="text-slate-500 dark:text-slate-400">Đã xác nhận thu</span>
+                      <p className="text-base font-extrabold text-emerald-700 dark:text-emerald-300 mt-1">
+                        {driverDetail.kpis.paid_income.toLocaleString("vi-VN")}đ
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-500/10 border border-amber-100 dark:border-amber-800/60">
+                      <span className="text-slate-500 dark:text-slate-400">Còn chờ thu</span>
+                      <p className="text-base font-extrabold text-amber-700 dark:text-amber-300 mt-1">
+                        {driverDetail.kpis.unpaid_income.toLocaleString("vi-VN")}đ
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700">
+                      <span className="text-slate-500 dark:text-slate-400">Chuyến hoàn thành</span>
+                      <p className="text-base font-extrabold text-slate-900 dark:text-white mt-1">
+                        {driverDetail.kpis.completed_trips}/{driverDetail.kpis.total_trips} chuyến
+                      </p>
+                      <span className="text-[10px] text-purple-600 dark:text-purple-400 font-semibold">
+                        ({driverDetail.kpis.dispatched_trips} chuyến điều phối)
+                      </span>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700">
+                      <span className="text-slate-500 dark:text-slate-400">Đúng giờ · Lấp đầy</span>
+                      <p className="text-base font-extrabold text-teal-600 dark:text-teal-400 mt-1">
+                        {driverDetail.kpis.on_time_rate != null ? `${driverDetail.kpis.on_time_rate}%` : "--"} ·{" "}
+                        {driverDetail.kpis.occupancy_rate}%
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-rose-50/60 dark:bg-rose-500/10 border border-rose-100 dark:border-rose-800/60">
+                      <span className="text-slate-500 dark:text-slate-400">Tỷ lệ hủy chuyến</span>
+                      <p className="text-base font-extrabold text-rose-600 dark:text-rose-400 mt-1">
+                        {driverDetail.kpis.cancel_rate}% ({driverDetail.kpis.cancelled_trips} chuyến)
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* 3. Lịch sử chi tiết từng Chuyến xe & từng Chặng hành khách của Tài xế */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Danh sách từng Chuyến xe & Chi tiết Chặng khách đi ({driverDetail.trips.length} chuyến)
+                      </h4>
+                      <div className="flex flex-wrap gap-1.5 text-[11px] font-bold">
+                        {[
+                          { k: "ALL", label: "Tất cả" },
+                          { k: "COMPLETED", label: "Hoàn thành" },
+                          { k: "ACTIVE", label: "Đang mở / Đang chạy" },
+                          { k: "CANCELLED", label: "Đã hủy" },
+                        ].map((f) => (
+                          <button
+                            key={f.k}
+                            type="button"
+                            onClick={() => setDriverTripStatusFilter(f.k)}
+                            className={`px-3 py-1 rounded-xl transition ${
+                              driverTripStatusFilter === f.k
+                                ? "bg-blue-600 text-white"
+                                : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
+                      {driverDetail.trips
+                        .filter((t) => {
+                          if (driverTripStatusFilter === "ALL") return true;
+                          if (driverTripStatusFilter === "ACTIVE") return ["OPEN", "FULL", "IN_PROGRESS"].includes(t.status);
+                          return t.status === driverTripStatusFilter;
+                        })
+                        .map((t) => {
+                          const expanded = Boolean(expandedTripIds[t.id]);
+                          return (
+                            <div
+                              key={t.id}
+                              className="rounded-2xl border border-slate-200/80 dark:border-slate-700 overflow-hidden text-xs"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleExpandTrip(t.id)}
+                                className="w-full px-4 py-3 bg-slate-50/70 dark:bg-slate-800/50 hover:bg-slate-100/80 dark:hover:bg-slate-800 flex flex-wrap items-center justify-between gap-2 text-left"
+                              >
+                                <div className="space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-extrabold text-slate-900 dark:text-white">
+                                      Chuyến #{t.id}: {t.origin_name.split(",")[0]} → {t.dest_name.split(",")[0]} ({t.distance_km} km)
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                        t.is_dispatched
+                                          ? "bg-purple-100 dark:bg-purple-500/20 text-purple-700 dark:text-purple-300"
+                                          : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300"
+                                      }`}
+                                    >
+                                      {t.is_dispatched ? "Admin điều phối" : "Tự đăng"}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 text-[10px] font-bold">
+                                      {t.status}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-slate-500">
+                                    Khởi hành: {formatDateTimeVN(t.departure_time)} · {t.vehicle_label} · {t.bookings_count} đơn đặt
+                                  </p>
+                                </div>
+
+                                <div className="flex items-center gap-3">
+                                  <div className="text-right">
+                                    <span className="font-extrabold text-emerald-600 dark:text-emerald-400 block">
+                                      {t.trip_income.toLocaleString("vi-VN")}đ
+                                    </span>
+                                    <span className="text-[10px] text-slate-400">
+                                      Đã thu {t.trip_paid.toLocaleString("vi-VN")}đ
+                                    </span>
+                                  </div>
+                                  {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                                </div>
+                              </button>
+
+                              {expanded && (
+                                <div className="p-3.5 bg-white dark:bg-[#1E293B] border-t border-slate-100 dark:border-slate-700 space-y-2">
+                                  {t.bookings.length === 0 ? (
+                                    <p className="text-slate-400 italic">Chuyến xe này chưa có hành khách đặt.</p>
+                                  ) : (
+                                    t.bookings.map((b) => (
+                                      <div
+                                        key={b.id}
+                                        className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 flex flex-wrap items-center justify-between gap-2"
+                                      >
+                                        <div>
+                                          <p className="font-bold text-slate-900 dark:text-white">
+                                            {b.passenger_name} ({b.passenger_phone || "Ẩn SĐT"}) ·{" "}
+                                            <span className="text-blue-600 dark:text-blue-400">
+                                              {b.booking_mode === "CHARTER" ? "Bao nguyên chuyến" : `Đi ghép ${b.seats_booked} người`}
+                                            </span>
+                                          </p>
+                                          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                                            Chặng khách đi: <strong>{b.pickup_name.split(",")[0]}</strong> →{" "}
+                                            <strong>{b.dropoff_name.split(",")[0]}</strong> ({b.segment_km} km)
+                                          </p>
+                                        </div>
+                                        <div className="text-right">
+                                          <p className="font-extrabold text-amber-600 dark:text-amber-400">
+                                            {Number(b.total_price).toLocaleString("vi-VN")}đ
+                                          </p>
+                                          <p className="text-[10px] font-bold text-slate-500">
+                                            {b.status} · {b.is_paid ? "Đã thanh toán" : "Chờ thu"}
+                                          </p>
+                                        </div>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </div>
+
+                  {/* 4. Nhận xét & Đánh giá thực tế từ Hành khách về Tài xế */}
+                  {driverDetail.reviews?.length > 0 && (
+                    <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-700">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Nhận xét của Hành khách về Tài xế ({driverDetail.reviews.length})
+                      </h4>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                        {driverDetail.reviews.slice(0, 6).map((r) => (
+                          <div
+                            key={r.id}
+                            className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-700"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-slate-800 dark:text-slate-100">
+                                {r.reviewer_name} (Chuyến #{r.trip_id})
+                              </span>
+                              <span className="font-extrabold text-amber-500">{r.rating} ★</span>
+                            </div>
+                            <p className="text-slate-600 dark:text-slate-300 mt-1">
+                              {r.comment || "Hành khách đánh giá hài lòng."}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
           {/* 3 Biểu đồ cột thống nhất cho Toàn ứng dụng (hoặc Tài xế đang được Admin chọn) */}
           <div className="space-y-5">

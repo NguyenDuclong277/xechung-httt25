@@ -9,9 +9,10 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.config import fmt_vn, utcnow
 from app.core.geo import decode_polyline, haversine_km, nearest_vertex
 from app.models.entities import ACTIVE_BOOKING_STATUSES, ACTIVE_TRIP_STATUSES, Booking, Review, Trip, User
-from app.schemas.dto import BookingCreate, ReviewCreate
+from app.schemas.dto import BookingCreate, BookingQuoteOut, BookingQuoteRequest, ReviewCreate
 from app.services.expiry import ExpiryService
 from app.services.notifications import NotificationService
+from app.services.pricing import SegmentPricingService
 from app.services.settings_service import SettingsService
 
 
@@ -94,7 +95,10 @@ class BookingController:
                         "id": ob.passenger.id,
                         "full_name": ob.passenger.full_name,
                         "seats_booked": ob.seats_booked,
+                        "booking_mode": ob.booking_mode or "SHARED",
+                        "segment_km": ob.segment_km,
                         "pickup_name": ob.pickup_name,
+                        "dropoff_name": ob.dropoff_name,
                         "pax_rating_avg": ob.passenger.pax_rating_avg,
                     })
         booking.co_passengers = co_pax
@@ -133,6 +137,52 @@ class BookingController:
             raise HTTPException(400, f"Điểm {label} cách lộ trình {d:.1f} km (tối đa {max_detour} km)")
 
     @staticmethod
+    def quote_booking(db: Session, payload: BookingQuoteRequest) -> BookingQuoteOut:
+        """Tính báo giá trực tiếp theo số km thực tế của chặng Điểm đón -> Điểm trả trên chuyến xe."""
+        trip = (
+            db.query(Trip)
+            .options(joinedload(Trip.bookings))
+            .filter(Trip.id == payload.trip_id)
+            .first()
+        )
+        if not trip:
+            raise HTTPException(404, "Không tìm thấy chuyến xe")
+        settings = SettingsService.all(db)
+        mode = (payload.booking_mode or "SHARED").upper()
+        seg = SegmentPricingService.measure_segment_on_trip(
+            trip, payload.pickup_lat, payload.pickup_lng, payload.dropoff_lat, payload.dropoff_lng
+        )
+        avail = SegmentPricingService.available_seats_for_segment(
+            trip, seg["start_pct"], seg["end_pct"], booking_mode=mode
+        )
+        seats_req = trip.total_seats if mode == "CHARTER" else payload.seats_booked
+        can_book = (
+            trip.status in ("OPEN", "FULL")
+            and trip.departure_time > utcnow()
+            and avail >= seats_req
+            and seats_req > 0
+        )
+        fare = SegmentPricingService.calculate_trip_booking_fare(
+            trip, seg["segment_km"], seg["ratio"], payload.seats_booked, mode, settings
+        )
+        return BookingQuoteOut(
+            trip_id=trip.id,
+            booking_mode=mode,
+            seats_booked=trip.total_seats if mode == "CHARTER" else payload.seats_booked,
+            segment_km=seg["segment_km"],
+            trip_km=seg["trip_km"],
+            ratio=seg["ratio"],
+            start_pct=seg["start_pct"],
+            end_pct=seg["end_pct"],
+            available_seats_on_segment=avail,
+            can_book_segment=can_book,
+            unit_price=fare["unit_price"],
+            total_price=fare["total_price"],
+            full_route_compare_price=fare["full_route_compare_price"],
+            saved_vs_full_route=fare["saved_vs_full_route"],
+        )
+
+    @staticmethod
     def request_booking(db: Session, passenger: User, payload: BookingCreate) -> Booking:
         ExpiryService.sweep(db)
         settings = SettingsService.all(db)
@@ -141,10 +191,10 @@ class BookingController:
         trip = BookingController._lock_trip(db, payload.trip_id)
         if trip.driver_id == passenger.id:
             raise HTTPException(400, "Bạn là Tài xế của chuyến xe này, không thể tự đặt chỗ")
-        if not trip.can_book(payload.seats_booked):
+        if trip.status not in ("OPEN", "FULL") or trip.departure_time <= now:
             raise HTTPException(
                 400,
-                f"Chuyến xe không thể đặt (Trạng thái: {trip.status}, còn {trip.available_seats} ghế trống)",
+                f"Chuyến xe không thể đặt (Trạng thái: {trip.status})",
             )
 
         dup = (
@@ -170,6 +220,26 @@ class BookingController:
             trip, payload.dropoff_lat, payload.dropoff_lng, max_detour, "trả", (trip.dest_lat, trip.dest_lng)
         )
 
+        mode = (payload.booking_mode or "SHARED").upper()
+        seg = SegmentPricingService.measure_segment_on_trip(
+            trip, payload.pickup_lat, payload.pickup_lng, payload.dropoff_lat, payload.dropoff_lng
+        )
+        avail_seg = SegmentPricingService.available_seats_for_segment(
+            trip, seg["start_pct"], seg["end_pct"], booking_mode=mode
+        )
+        seats_needed = trip.total_seats if mode == "CHARTER" else payload.seats_booked
+        if avail_seg < seats_needed:
+            if mode == "CHARTER":
+                raise HTTPException(400, "Đoạn lộ trình này đã có hành khách ghép khác nên không thể đặt Bao nguyên chuyến")
+            raise HTTPException(
+                400,
+                f"Đoạn lộ trình bạn chọn chỉ còn {avail_seg} chỗ trống (cần {seats_needed} chỗ)",
+            )
+
+        fare = SegmentPricingService.calculate_trip_booking_fare(
+            trip, seg["segment_km"], seg["ratio"], payload.seats_booked, mode, settings
+        )
+
         exp_limit = now + timedelta(hours=settings["booking_expiry_hours"])
         before_dep = trip.departure_time - timedelta(hours=1)
         expires_at = min(exp_limit, before_dep) if before_dep > now else trip.departure_time
@@ -177,8 +247,12 @@ class BookingController:
         booking = Booking(
             trip_id=trip.id,
             passenger_id=passenger.id,
-            seats_booked=payload.seats_booked,
-            total_price=round(payload.seats_booked * trip.price_per_seat, 0),
+            seats_booked=seats_needed,
+            total_price=fare["total_price"],
+            booking_mode=mode,
+            segment_km=seg["segment_km"],
+            route_start_pct=seg["start_pct"],
+            route_end_pct=seg["end_pct"],
             pickup_name=payload.pickup_name or trip.origin_name,
             pickup_lat=payload.pickup_lat if payload.pickup_lat is not None else trip.origin_lat,
             pickup_lng=payload.pickup_lng if payload.pickup_lng is not None else trip.origin_lng,
@@ -189,13 +263,15 @@ class BookingController:
             status="PENDING",
             expires_at=expires_at,
         )
+        db.add(booking)
         if trip.auto_accept:
-            trip.reserve_seats(payload.seats_booked)
             booking.status = "CONFIRMED"
             booking.confirmed_at = now
             booking.expires_at = None
+            db.flush()
+            db.refresh(trip)
+            SegmentPricingService.sync_trip_capacity_state(trip)
 
-        db.add(booking)
         db.commit()
 
         from app.services.chat_and_requests import ALERT_PREFIX_BOOKING, ChatService
@@ -248,38 +324,48 @@ class BookingController:
             raise HTTPException(400, "Chuyến xe đã khởi hành hoặc kết thúc, không thể thay đổi chỗ")
 
         changes = data.model_dump(exclude_unset=True)
-        if "seats_booked" in changes and changes["seats_booked"] is not None:
-            new_seats = int(changes["seats_booked"])
-            diff = new_seats - b.seats_booked
-            if diff != 0:
-                trip = BookingController._lock_trip(db, b.trip_id)
-                if b.status == "CONFIRMED":
-                    if diff > 0:
-                        if trip.available_seats < diff:
-                            raise HTTPException(400, f"Chuyến xe chỉ còn {trip.available_seats} ghế trống bổ sung")
-                        trip.reserve_seats(diff)
-                    else:
-                        trip.release_seats(-diff)
-                else:
-                    if trip.available_seats < new_seats:
-                        raise HTTPException(400, f"Chuyến xe chỉ còn {trip.available_seats} ghế trống")
-                b.seats_booked = new_seats
-                b.total_price = round(new_seats * b.trip.price_per_seat, 0)
+        trip = BookingController._lock_trip(db, b.trip_id)
+        settings = SettingsService.all(db)
 
         for k in ("pickup_name", "pickup_lat", "pickup_lng", "dropoff_name", "dropoff_lat", "dropoff_lng", "pickup_note"):
             if k in changes and changes[k] is not None:
                 setattr(b, k, changes[k].strip() if isinstance(changes[k], str) else changes[k])
 
-        # Sửa tọa độ cũng phải đi qua cùng kiểm tra bán kính lộ trình như lúc đặt
         if any(k in changes for k in ("pickup_lat", "pickup_lng", "dropoff_lat", "dropoff_lng")):
-            max_detour = SettingsService.all(db)["max_pickup_detour_km"]
+            max_detour = settings["max_pickup_detour_km"]
             BookingController._check_stop_detour(
-                b.trip, b.pickup_lat, b.pickup_lng, max_detour, "đón", (b.trip.origin_lat, b.trip.origin_lng)
+                trip, b.pickup_lat, b.pickup_lng, max_detour, "đón", (trip.origin_lat, trip.origin_lng)
             )
             BookingController._check_stop_detour(
-                b.trip, b.dropoff_lat, b.dropoff_lng, max_detour, "trả", (b.trip.dest_lat, b.trip.dest_lng)
+                trip, b.dropoff_lat, b.dropoff_lng, max_detour, "trả", (trip.dest_lat, trip.dest_lng)
             )
 
+        new_mode = (changes.get("booking_mode") or b.booking_mode or "SHARED").upper()
+        seg = SegmentPricingService.measure_segment_on_trip(
+            trip, b.pickup_lat, b.pickup_lng, b.dropoff_lat, b.dropoff_lng
+        )
+        raw_seats = int(changes["seats_booked"]) if ("seats_booked" in changes and changes["seats_booked"] is not None) else b.seats_booked
+        needed_seats = trip.total_seats if new_mode == "CHARTER" else raw_seats
+
+        avail_seg = SegmentPricingService.available_seats_for_segment(
+            trip, seg["start_pct"], seg["end_pct"], booking_mode=new_mode, exclude_booking_id=b.id
+        )
+        if avail_seg < needed_seats:
+            raise HTTPException(400, f"Đoạn lộ trình này chỉ còn {avail_seg} chỗ trống")
+
+        fare = SegmentPricingService.calculate_trip_booking_fare(
+            trip, seg["segment_km"], seg["ratio"], raw_seats, new_mode, settings
+        )
+        b.booking_mode = new_mode
+        b.seats_booked = needed_seats
+        b.segment_km = seg["segment_km"]
+        b.route_start_pct = seg["start_pct"]
+        b.route_end_pct = seg["end_pct"]
+        b.total_price = fare["total_price"]
+
+        db.flush()
+        db.refresh(trip)
+        SegmentPricingService.sync_trip_capacity_state(trip)
         db.commit()
         return BookingController._enrich_contacts(BookingController.get_detail(db, b.id), passenger)
 
@@ -293,16 +379,24 @@ class BookingController:
             raise HTTPException(400, f"Không thể duyệt yêu cầu đang ở trạng thái {b.status}")
 
         trip = BookingController._lock_trip(db, b.trip_id)
-        if trip.status not in ("OPEN",):
+        if trip.status not in ("OPEN", "FULL"):
             raise HTTPException(400, f"Chuyến xe đang ở trạng thái {trip.status}, không thể nhận thêm khách")
-        try:
-            trip.reserve_seats(b.seats_booked)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
 
-        b.status = "CONFIRMED"
-        b.confirmed_at = utcnow()
-        b.expires_at = None
+        b_in_trip = next((x for x in trip.bookings if x.id == b.id), b)
+        s_pct = float(b_in_trip.route_start_pct if b_in_trip.route_start_pct is not None else 0.0)
+        e_pct = float(b_in_trip.route_end_pct if b_in_trip.route_end_pct is not None else 100.0)
+        mode = (b_in_trip.booking_mode or "SHARED").upper()
+        avail_seg = SegmentPricingService.available_seats_for_segment(
+            trip, s_pct, e_pct, booking_mode=mode, exclude_booking_id=b.id
+        )
+        if avail_seg < b_in_trip.seats_booked:
+            raise HTTPException(400, "Số chỗ trống trên đoạn lộ trình này không đủ để xác nhận yêu cầu")
+
+        b_in_trip.status = "CONFIRMED"
+        b_in_trip.confirmed_at = utcnow()
+        b_in_trip.expires_at = None
+        db.flush()
+        SegmentPricingService.sync_trip_capacity_state(trip)
         db.commit()
 
         from app.services.chat_and_requests import ALERT_PREFIX_BOOKING, ChatService
@@ -360,16 +454,18 @@ class BookingController:
             raise HTTPException(400, "Chuyến xe đang chạy hoặc đã hoàn thành, không thể hủy đặt chỗ")
 
         was_confirmed = b.status == "CONFIRMED"
-        if was_confirmed:
-            trip = BookingController._lock_trip(db, b.trip_id)
-            trip.release_seats(b.seats_booked)
-            if (trip.departure_time - now) < timedelta(hours=settings["late_cancel_hours"]):
-                b.is_late_cancel = True
+        trip = BookingController._lock_trip(db, b.trip_id)
+        b_in_trip = next((x for x in trip.bookings if x.id == b.id), b)
+        if was_confirmed and (trip.departure_time - now) < timedelta(hours=settings["late_cancel_hours"]):
+            b_in_trip.is_late_cancel = True
 
-        b.status = "CANCELLED"
-        b.cancelled_by = "ADMIN" if is_admin else ("DRIVER" if is_driver else "PASSENGER")
-        b.cancel_reason = reason.strip()
-        b.expires_at = None
+        b_in_trip.status = "CANCELLED"
+        b_in_trip.cancelled_by = "ADMIN" if is_admin else ("DRIVER" if is_driver else "PASSENGER")
+        b_in_trip.cancel_reason = reason.strip()
+        b_in_trip.expires_at = None
+        if was_confirmed:
+            db.flush()
+            SegmentPricingService.sync_trip_capacity_state(trip)
         db.commit()
 
         actor_label = "Quản trị viên" if is_admin else ("Tài xế" if is_driver else "Hành khách")

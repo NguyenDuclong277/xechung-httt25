@@ -1,9 +1,48 @@
 from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 
+from app.core.database import SessionLocal
 from app.main import app
+from app.models.entities import Booking, Conversation, Message, Notification, Review, RideRequest, Trip
 
 client = TestClient(app)
+_BASELINE = {}
+
+
+def setup_module(module):
+    db = SessionLocal()
+    try:
+        _BASELINE["max_trip_id"] = max([tid for (tid,) in db.query(Trip.id).all()] or [0])
+        _BASELINE["max_rr_id"] = max([rid for (rid,) in db.query(RideRequest.id).all()] or [0])
+        _BASELINE["max_notif_id"] = max([nid for (nid,) in db.query(Notification.id).all()] or [0])
+    finally:
+        db.close()
+
+
+def teardown_module(module):
+    """Tự động dọn sạch các chuyến/đơn test sau khi chạy pytest để không làm bẩn dữ liệu Demo."""
+    db = SessionLocal()
+    try:
+        max_tid = _BASELINE.get("max_trip_id", 0)
+        max_rid = _BASELINE.get("max_rr_id", 0)
+        max_nid = _BASELINE.get("max_notif_id", 0)
+        test_tids = [tid for (tid,) in db.query(Trip.id).filter(Trip.id > max_tid).all()]
+        if test_tids:
+            db.query(RideRequest).filter(RideRequest.assigned_trip_id.in_(test_tids)).update(
+                {RideRequest.assigned_trip_id: None}, synchronize_session=False
+            )
+            cids = [cid for (cid,) in db.query(Conversation.id).filter(Conversation.trip_id.in_(test_tids)).all()]
+            if cids:
+                db.query(Message).filter(Message.conversation_id.in_(cids)).delete(synchronize_session=False)
+                db.query(Conversation).filter(Conversation.id.in_(cids)).delete(synchronize_session=False)
+            db.query(Review).filter(Review.trip_id.in_(test_tids)).delete(synchronize_session=False)
+            db.query(Booking).filter(Booking.trip_id.in_(test_tids)).delete(synchronize_session=False)
+            db.query(Trip).filter(Trip.id.in_(test_tids)).delete(synchronize_session=False)
+        db.query(RideRequest).filter(RideRequest.id > max_rid).delete(synchronize_session=False)
+        db.query(Notification).filter(Notification.id > max_nid).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
 
 
 def _login(email: str, password: str = "123456"):
@@ -91,17 +130,35 @@ def test_03_trip_validation_and_search():
     })
     assert r_seats.status_code == 400
 
-    # 3. Tìm kiếm không dấu & theo tọa độ bán kính
-    sr_text = client.get("/api/trips", params={"destination": "ben thanh"})
-    assert sr_text.status_code == 200
-    assert sr_text.json()["total"] >= 1
-
-    sr_geo = client.get("/api/trips", params={
-        "origin_lat": 10.8431, "origin_lng": 106.8399,
-        "dest_lat": 10.7725, "dest_lng": 106.6980, "radius_km": 4,
+    # 3. Tạo 1 chuyến mở trong tương lai để kiểm chứng tìm kiếm không dấu & theo tọa độ bán kính bất kể ngày chạy test
+    valid_dep_dt = datetime.now(timezone.utc) + timedelta(days=9, hours=4)
+    for ex in client.get("/api/trips/my", headers=tuan_h).json():
+        if ex["status"] in ("OPEN", "FULL"):
+            ex_dt = datetime.fromisoformat(ex["departure_time"].replace("Z", "+00:00"))
+            if abs((ex_dt - valid_dep_dt).total_seconds()) < 6 * 3600:
+                client.post(f"/api/trips/{ex['id']}/cancel", headers=tuan_h, json={"reason": "Dọn chuyến test search"})
+    seed_tr = client.post("/api/trips", headers=tuan_h, json={
+        "vehicle_id": vf8_id,
+        "origin_name": "Vinhomes Grand Park, TP. Thủ Đức, TP.HCM", "origin_lat": 10.8431, "origin_lng": 106.8399,
+        "dest_name": "Chợ Bến Thành, Quận 1, TP.HCM", "dest_lat": 10.7725, "dest_lng": 106.6980,
+        "departure_time": valid_dep_dt.isoformat(), "total_seats": 3, "price_per_seat": 45000,
     })
-    assert sr_geo.status_code == 200
-    assert sr_geo.json()["total"] >= 1
+    assert seed_tr.status_code == 201, seed_tr.text
+    seed_tid = seed_tr.json()["id"]
+
+    try:
+        sr_text = client.get("/api/trips", params={"destination": "ben thanh"})
+        assert sr_text.status_code == 200
+        assert sr_text.json()["total"] >= 1
+
+        sr_geo = client.get("/api/trips", params={
+            "origin_lat": 10.8431, "origin_lng": 106.8399,
+            "dest_lat": 10.7725, "dest_lng": 106.6980, "radius_km": 4,
+        })
+        assert sr_geo.status_code == 200
+        assert sr_geo.json()["total"] >= 1
+    finally:
+        client.post(f"/api/trips/{seed_tid}/cancel", headers=tuan_h, json={"reason": "Hoàn tất test search"})
 
 
 def test_04_end_to_end_trip_eta_booking_chat_review():
@@ -309,4 +366,175 @@ def test_05_edge_cases_hardening():
         unlock_res = client.put(f"/api/admin/users/{huy['id']}/toggle-active", headers=admin_h)
         assert unlock_res.json()["is_active"] is True
     assert client.get("/api/auth/me", headers=huy_h).status_code == 200
+
+
+def test_07_segment_pricing_and_corridor_occupancy():
+    """Kiểm chứng: Giá A->C khác giá B->C theo số km thực tế & Khách A->B xuống ở B giải phóng chỗ cho khách B->C."""
+    huong_h, _, _ = _login("huong.pham@carpool.vn")
+    linh_h, _, _ = _login("linh.vo@carpool.vn")
+    huy_h, _, _ = _login("huy.do@carpool.vn")
+
+    veh_id = client.get("/api/vehicles/my", headers=huong_h).json()[0]["id"]
+    target_dt = datetime.now(timezone.utc) + timedelta(days=15, hours=2)
+    for ex in client.get("/api/trips/my", headers=huong_h).json():
+        if ex["status"] in ("OPEN", "FULL"):
+            ex_dt = datetime.fromisoformat(ex["departure_time"].replace("Z", "+00:00"))
+            if abs((ex_dt - target_dt).total_seconds()) < 8 * 3600:
+                client.post(f"/api/trips/{ex['id']}/cancel", headers=huong_h, json={"reason": "Dọn chuyến test chặng"})
+
+    # Tuyến A (Chợ Bến Thành) -> C (KĐT ĐHQG Thủ Đức) đi ngang qua B (Landmark 81), chỉ mở 1 ghế khách duy nhất
+    cr = client.post("/api/trips", headers=huong_h, json={
+        "vehicle_id": veh_id,
+        "origin_name": "Chợ Bến Thành, Quận 1, TP.HCM", "origin_lat": 10.7725, "origin_lng": 106.6980,
+        "dest_name": "Khu đô thị ĐHQG TP.HCM, TP. Thủ Đức", "dest_lat": 10.8700, "dest_lng": 106.8030,
+        "departure_time": target_dt.isoformat(),
+        "total_seats": 1,
+        "price_per_seat": 120000,
+        "auto_accept": True,
+    })
+    assert cr.status_code == 201, cr.text
+    tid = cr.json()["id"]
+
+    try:
+        # 1. Báo giá trọn tuyến A -> C vs chặng giữa B -> C
+        q_full = client.post("/api/bookings/quote", json={
+            "trip_id": tid, "seats_booked": 1, "booking_mode": "SHARED",
+            "pickup_lat": 10.7725, "pickup_lng": 106.6980,
+            "dropoff_lat": 10.8700, "dropoff_lng": 106.8030,
+        }).json()
+        q_bc = client.post("/api/bookings/quote", json={
+            "trip_id": tid, "seats_booked": 1, "booking_mode": "SHARED",
+            "pickup_lat": 10.7950, "pickup_lng": 106.7218,
+            "dropoff_lat": 10.8700, "dropoff_lng": 106.8030,
+        }).json()
+        assert q_full["total_price"] == 120000
+        assert q_bc["segment_km"] < q_full["segment_km"]
+        assert q_bc["total_price"] < q_full["total_price"]
+        assert q_bc["saved_vs_full_route"] > 0
+
+        # 2. Khách 1 (Linh) đặt chặng đầu A -> B (Chợ Bến Thành -> Landmark 81)
+        b_ab = client.post("/api/bookings", headers=linh_h, json={
+            "trip_id": tid, "seats_booked": 1, "booking_mode": "SHARED",
+            "pickup_name": "Chợ Bến Thành", "pickup_lat": 10.7725, "pickup_lng": 106.6980,
+            "dropoff_name": "Landmark 81", "dropoff_lat": 10.7950, "dropoff_lng": 106.7218,
+        })
+        assert b_ab.status_code == 201, b_ab.text
+        assert b_ab.json()["total_price"] < 120000
+        # Dù xe chỉ có 1 ghế, nhưng Linh xuống tại B nên đoạn B -> C vẫn còn trống -> chuyến vẫn OPEN!
+        assert client.get(f"/api/trips/{tid}").json()["status"] == "OPEN"
+
+        # 3. Khách 2 (Huy) thử đặt trùng chặng A -> B -> bị chặn vì đoạn A -> B đã kín 1/1 ghế
+        b_dup_ab = client.post("/api/bookings", headers=huy_h, json={
+            "trip_id": tid, "seats_booked": 1, "booking_mode": "SHARED",
+            "pickup_name": "Chợ Bến Thành", "pickup_lat": 10.7725, "pickup_lng": 106.6980,
+            "dropoff_name": "Landmark 81", "dropoff_lat": 10.7950, "dropoff_lng": 106.7218,
+        })
+        assert b_dup_ab.status_code == 400
+
+        # 4. Khách 2 (Huy) đặt chặng nối tiếp B -> C (Landmark 81 -> ĐHQG) -> THÀNH CÔNG!
+        b_bc = client.post("/api/bookings", headers=huy_h, json={
+            "trip_id": tid, "seats_booked": 1, "booking_mode": "SHARED",
+            "pickup_name": "Landmark 81", "pickup_lat": 10.7950, "pickup_lng": 106.7218,
+            "dropoff_name": "KĐT ĐHQG", "dropoff_lat": 10.8700, "dropoff_lng": 106.8030,
+        })
+        assert b_bc.status_code == 201, b_bc.text
+        assert b_bc.json()["total_price"] < 120000
+        # Nay cả A->B lẫn B->C đều đã kín -> chuyến tự động chuyển sang FULL!
+        assert client.get(f"/api/trips/{tid}").json()["status"] == "FULL"
+    finally:
+        client.post(f"/api/trips/{tid}/cancel", headers=huong_h, json={"reason": "Dọn chuyến sau test_07"})
+
+
+def test_08_admin_driver_dispatch_and_reassign():
+    """Kiểm chứng: Khách gửi đơn đặt chuyến -> Admin điều phối giao Tài xế A -> Admin đổi sang Tài xế B."""
+    admin_h, _, _ = _login("admin@carpool.vn")
+    linh_h, _, _ = _login("linh.vo@carpool.vn")
+    tuan_h, _, tuan = _login("tuan.tran@carpool.vn")
+    minh_h, _, minh = _login("minh.nguyen@carpool.vn")
+
+    tuan_veh = client.get("/api/vehicles/my", headers=tuan_h).json()[0]["id"]
+    minh_veh = client.get("/api/vehicles/my", headers=minh_h).json()[0]["id"]
+
+    dep_from = datetime.now(timezone.utc) + timedelta(days=18, hours=3)
+    dep_to = dep_from + timedelta(hours=2)
+
+    # Dọn chuyến trùng khung giờ nếu có của Tuấn và Minh
+    for hdr in (tuan_h, minh_h):
+        for ex in client.get("/api/trips/my", headers=hdr).json():
+            if ex["status"] in ("OPEN", "FULL"):
+                ex_dt = datetime.fromisoformat(ex["departure_time"].replace("Z", "+00:00"))
+                if abs((ex_dt - dep_from).total_seconds()) < 8 * 3600:
+                    client.post(f"/api/trips/{ex['id']}/cancel", headers=hdr, json={"reason": "Dọn test điều phối"})
+
+    # 1. Khách tạo đơn đặt chuyến theo lộ trình riêng -> tự tính km & báo giá
+    rr_res = client.post("/api/ride-requests", headers=linh_h, json={
+        "origin_name": "Chợ Bến Thành, Quận 1", "origin_lat": 10.7725, "origin_lng": 106.6980,
+        "dest_name": "Sân bay Tân Sơn Nhất", "dest_lat": 10.8185, "dest_lng": 106.6588,
+        "depart_from": dep_from.isoformat(),
+        "depart_to": dep_to.isoformat(),
+        "seats": 2,
+        "booking_mode": "SHARED",
+        "note": "Cần cốp để 1 vali",
+    })
+    assert rr_res.status_code == 201, rr_res.text
+    rr = rr_res.json()
+    assert rr["distance_km"] > 1.0
+    assert rr["estimated_price"] > 0
+
+    # 2. Admin xem tổng quan điều phối
+    ov = client.get("/api/admin/dispatch/overview", headers=admin_h)
+    assert ov.status_code == 200
+    assert any(r["id"] == rr["id"] for r in ov.json()["pending_requests"])
+
+    # 3. Admin gom đơn và chỉ định Tài xế Tuấn chạy
+    disp = client.post("/api/admin/dispatch/create-trip", headers=admin_h, json={
+        "request_ids": [rr["id"]],
+        "driver_id": tuan["id"],
+        "vehicle_id": tuan_veh,
+        "departure_time": dep_from.isoformat(),
+        "notes": "Lệnh điều phối test_08",
+    })
+    assert disp.status_code == 200, disp.text
+    tid = disp.json()["trip_id"]
+
+    try:
+        tr_info = client.get(f"/api/trips/{tid}").json()
+        assert tr_info["is_dispatched"] is True
+        assert tr_info["driver_id"] == tuan["id"]
+
+        # 4. Tài xế Tuấn báo sự cố -> Admin đổi sang Tài xế Minh
+        reas = client.post(f"/api/admin/dispatch/trips/{tid}/reassign", headers=admin_h, json={
+            "driver_id": minh["id"],
+            "vehicle_id": minh_veh,
+            "reason": "Xe Tuấn cần kiểm tra lốp, đổi sang xe Minh",
+        })
+        assert reas.status_code == 200, reas.text
+        assert client.get(f"/api/trips/{tid}").json()["driver_id"] == minh["id"]
+    finally:
+        client.post(f"/api/trips/{tid}/cancel", headers=admin_h, json={"reason": "Dọn chuyến sau test_08"})
+
+
+def test_09_admin_driver_detail_report_and_csv():
+    """Kiểm chứng: Admin xem hồ sơ thống kê chi tiết từng tài xế & xuất CSV riêng tài xế đó."""
+    admin_h, _, _ = _login("admin@carpool.vn")
+    user_h, _, huong = _login("huong.pham@carpool.vn")
+
+    # Người dùng thường không được gọi API thống kê chi tiết tài xế của Admin
+    assert client.get(f"/api/reports/admin/drivers/{huong['id']}", headers=user_h).status_code == 403
+
+    # Admin xem được trọn vẹn hồ sơ, xe, KPI, danh sách chuyến + chặng khách & đánh giá của tài xế
+    det = client.get(f"/api/reports/admin/drivers/{huong['id']}", headers=admin_h)
+    assert det.status_code == 200, det.text
+    body = det.json()
+    assert body["driver"]["id"] == huong["id"]
+    assert len(body["driver"]["vehicles"]) >= 1
+    assert "cancel_rate" in body["kpis"]
+    assert "dispatched_trips" in body["kpis"]
+    assert isinstance(body["trips"], list)
+    assert isinstance(body["reviews"], list)
+
+    csv_res = client.get(f"/api/reports/admin/drivers/{huong['id']}/export.csv", headers=admin_h)
+    assert csv_res.status_code == 200
+    assert csv_res.content.startswith(b"\xef\xbb\xbf")
+    assert "Chặng khách đi" in csv_res.text
 
