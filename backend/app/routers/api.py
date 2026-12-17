@@ -599,11 +599,3 @@ def admin_update_settings(
     except ValueError as e:
         raise HTTPException(400, str(e))
     return SettingsService.describe(db)
-
-
-@api_router.post("/api/admin/demo/reset", tags=["Admin"])
-def admin_reset_demo_data(admin: User = Depends(get_current_admin)):
-    """Làm mới toàn bộ mốc thời gian và dữ liệu mẫu Demo ngay trên giao diện Admin."""
-    from app.services.demo_seed import seed_demo_data
-
-    return seed_demo_data()

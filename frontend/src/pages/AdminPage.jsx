@@ -57,7 +57,6 @@ export default function AdminPage() {
   const [reassignDriverId, setReassignDriverId] = useState("");
   const [reassignVehicleId, setReassignVehicleId] = useState("");
   const [reassignReason, setReassignReason] = useState("Tài xế cũ báo bận đột xuất, điều phối xe thay thế");
-  const [seedingDemo, setSeedingDemo] = useState(false);
 
   const isAdmin = Boolean(user && user.role === "ADMIN");
 
@@ -288,24 +287,6 @@ export default function AdminPage() {
     }
   };
 
-  const handleResetDemoData = async () => {
-    setSeedingDemo(true);
-    try {
-      const res = await apiClient.post("/api/admin/demo/reset");
-      const s = res.data || {};
-      showToast(
-        "Đã làm mới toàn bộ dữ liệu mẫu Demo!",
-        `${s.trips_in_progress || 0} chuyến đang chạy · ${s.trips_open || 0} chuyến mở · ${s.ride_requests_open || 0} đơn chờ điều phối.`,
-        "success"
-      );
-      loadAll();
-    } catch (err) {
-      showToast("Không thể làm mới dữ liệu Demo", err.response?.data?.detail || "", "error");
-    } finally {
-      setSeedingDemo(false);
-    }
-  };
-
   const selectedDispatchDriverObj = driversList.find((d) => String(d.id) === String(dispatchDriverId));
   const selectedReassignDriverObj = driversList.find((d) => String(d.id) === String(reassignDriverId));
 
@@ -363,16 +344,6 @@ export default function AdminPage() {
               );
             })}
           </div>
-          <button
-            type="button"
-            onClick={handleResetDemoData}
-            disabled={seedingDemo}
-            className="px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition disabled:opacity-50"
-            title="Khôi phục và cập nhật mốc thời gian mới nhất cho toàn bộ dữ liệu mẫu thuyết trình"
-          >
-            <PlusCircle className={`w-3.5 h-3.5 ${seedingDemo ? "animate-spin" : ""}`} />
-            <span>{seedingDemo ? "Đang tạo mẫu..." : "Làm mới dữ liệu Demo"}</span>
-          </button>
           <button
             type="button"
             onClick={loadAll}
