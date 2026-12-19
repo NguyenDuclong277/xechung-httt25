@@ -18,12 +18,14 @@ Trong thực tế, rất nhiều chuyến xe liên tỉnh hoặc đi làm hằng
 
 ## 2. Tính năng chính
 
-1. **Tìm chuyến thông minh & đón dọc đường:** Lọc chuyến theo điểm đi, điểm đến, ngày khởi hành, số ghế trống và xem trực quan lộ trình trên bản đồ.
-2. **Đăng chuyến nhanh trong 3 bước:** Tài xế nhập lộ trình, chọn xe đã đăng ký, hệ thống tự tính khoảng cách, thời gian dự kiến và gợi ý giá cước hợp lý.
-3. **Đặt chỗ & Quản lý sơ đồ ghế:** Khách chọn ghế trống, gửi yêu cầu đặt chỗ; hệ thống tự động giữ chỗ an toàn tránh đặt trùng, cập nhật trạng thái duyệt/hủy tức thì.
-4. **Theo dõi hành trình trực tiếp:** Cập nhật trạng thái chuyến đi (Chuẩn bị → Đang chạy → Đã đón → Hoàn thành) kèm thời gian dự kiến đến điểm đón (ETA).
-5. **Nhắn tin nội bộ 1–1 & Thông báo tức thì:** Hành khách và tài xế trao đổi trực tiếp điểm đón ngay trong ứng dụng mà không cần lộ số điện thoại trước khi xác nhận; nhận thông báo tự động qua WebSocket.
-6. **Đánh giá 2 chiều & Báo cáo thống kê:** Chấm điểm uy tín sau mỗi chuyến đi; biểu đồ thống kê doanh thu, số chuyến và khu vực quản trị linh hoạt.
+1. **Tìm chuyến thông minh & đón dọc đường:** Lọc chuyến theo điểm đi, điểm đến, ngày khởi hành, số ghế trống và xem trực quan lộ trình trên bản đồ; hỗ trợ gõ tìm không dấu tiếng Việt.
+2. **Đặt chuyến theo chặng (`SHARED` / `CHARTER`) & Tái sử dụng ghế:** Tính giá động theo đúng số km thực tế của từng đoạn đường (`A → C` khác giá `B → C`), hỗ trợ **Đi ghép theo lộ trình** hoặc **Bao nguyên chuyến riêng**. Khi khách chặng đầu `A → B` xuống xe, ghế tự động giải phóng cho khách chặng sau `B → C`.
+3. **Đăng chuyến nhanh trong 3 bước:** Tài xế nhập lộ trình, chọn xe đã đăng ký, hệ thống tự tính khoảng cách, thời gian dự kiến (kèm hệ số giờ cao điểm) và gợi ý giá cước hợp lý.
+4. **Quản lý sơ đồ ghế & Theo dõi hành trình trực tiếp:** Giữ chỗ an toàn chống đặt trùng theo từng đoạn đường; cập nhật trạng thái chuyến đi (Chuẩn bị → Đang chạy → Đã đón → Hoàn thành) kèm thời gian dự kiến đến điểm đón (ETA).
+5. **Trung tâm Điều phối Tài xế (Admin):** Theo dõi trạng thái tài xế (`Sẵn sàng` / `Đang chạy` / `Tạm nghỉ`), gom 1 hoặc nhiều đơn yêu cầu đặt chuyến (`RideRequest`) để tạo chuyến mới và giao tài xế, ghép đơn vào chuyến đang mở, hoặc **Đổi tài xế** thay thế khi phát sinh sự cố.
+6. **Nhắn tin nội bộ 1–1 & Thông báo tức thì:** Hành khách và tài xế trao đổi trực tiếp điểm đón ngay trong ứng dụng mà không lộ số điện thoại trước khi xác nhận; nhận thông báo tự động qua WebSocket.
+7. **Đánh giá 2 chiều & Thống kê chi tiết từng tài xế:** Chấm điểm uy tín sau mỗi chuyến; biểu đồ doanh thu Tuần/Tháng/Năm toàn hệ thống, cho phép Admin **xem chi tiết từng tài xế** (phương tiện, 6 chỉ số KPI, lịch sử từng chuyến theo chặng khách ngồi, đánh giá sao) và xuất Excel (CSV UTF-8).
+8. **Cấu hình linh hoạt 21 tham số hệ thống:** Admin điều chỉnh trực tiếp bảng giá theo km, phí mở cửa, hệ số bao nguyên chuyến, hệ số giờ cao điểm, bán kính tìm kiếm và thời hạn tự hủy.
 
 ---
 
@@ -43,8 +45,20 @@ Trong thực tế, rất nhiều chuyến xe liên tỉnh hoặc đi làm hằng
 4. **Cập nhật hành trình:** Khi bắt đầu chạy, nhấn cập nhật trạng thái chuyến đi để hành khách theo dõi tiến độ theo thời gian thực.
 
 ### C. Dành cho Quản trị viên
-1. Đăng nhập bằng tài khoản quản trị để mở mục **Quản trị** và **Báo cáo**.
-2. Kiểm tra danh sách người dùng, duyệt/quản lý phương tiện, điều chỉnh cấu hình hệ thống (giá gợi ý, phí dịch vụ) và xem thống kê tổng quan.
+1. Đăng nhập bằng tài khoản quản trị để mở mục **Quản trị** (`/admin`) và **Báo cáo** (`/reports`).
+2. Tại tab **Điều phối Tài xế**: tích chọn 1 hoặc nhiều đơn cùng tuyến để **Gộp & Giao tài xế**, bấm **Ghép vào chuyến đang mở**, hoặc bấm **Đổi tài xế** khi tài xế cũ báo bận.
+3. Tại mục **Báo cáo**: xem biểu đồ toàn hệ thống và bấm **Xem chi tiết** từng tài xế để xem xe, 6 chỉ số KPI, lịch sử từng chuyến/chặng khách ngồi, đánh giá và tải báo cáo CSV riêng của tài xế đó.
+4. Quản lý tài khoản, duyệt biển số phương tiện và điều chỉnh 21 tham số vận hành (gồm phí mở cửa, đơn giá/km và hệ số bao nguyên chuyến).
+
+### Tài khoản Demo nhanh (Mật khẩu chung: `123456`)
+
+| Vai trò | Email đăng nhập |
+| :--- | :--- |
+| **Quản trị viên (Admin)** | `admin@carpool.vn` |
+| **Tài xế (Đặt theo chặng & Duyệt vé)** | `tuan.tran@carpool.vn` |
+| **Tài xế (Chuyến đang chạy GPS/ETA)** | `nam.le@carpool.vn` |
+| **Tài xế Liên tỉnh / Điều phối (2 xe)** | `khoa.dang@carpool.vn` |
+| **Hành khách** | `mai.hoang@carpool.vn` / `bao.phan@carpool.vn` |
 
 ---
 
